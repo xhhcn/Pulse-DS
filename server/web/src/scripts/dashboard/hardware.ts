@@ -513,13 +513,20 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
       `${state}${rebuild}${r.state ? ` <span class="t-3">${esc(r.state)}</span>` : ''}`,
     ]);
   });
+  // A pool as an array: its layout, its disks online / in all, its state with
+  // any errors and a resilver. Agents before 1.0.15 read only the name and
+  // the state (and never the errors), so the members say nothing then.
   (Array.isArray(hw.zfs) ? hw.zfs : []).forEach((z: any) => {
     const ok = String(z.state || '').toUpperCase() === 'ONLINE';
+    const errors = Number(z.errors) || 0;
+    const errorText = errors ? ` <span class="text-[var(--warn)]">${esc(tn('hw.zfsErrors', errors, { n: int(errors) }))}</span>` : '';
+    // ZFS calls its rebuild a resilver (as the health issue does).
+    const rebuild = z.rebuild_pct != null ? ' ' + pill('warn', t('hw.resilvering', { pct: num(z.rebuild_pct) })) : '';
     raidRows.push([
       `<span class="font-semibold mono">${esc(z.name)}</span>`,
-      'ZFS',
-      z.errors ? `<span class="text-[var(--warn)]">${esc(tn('hw.zfsErrors', Number(z.errors), { n: int(z.errors) }))}</span>` : esc(tn('hw.zfsErrors', 0)),
-      pill(ok ? 'ok' : 'crit', z.state || '—'),
+      z.layout ? `ZFS ${esc(z.layout)}` : 'ZFS',
+      z.devices_total ? `${int(z.devices_online)} / ${int(z.devices_total)}` : '<span class="t-3">—</span>',
+      `${pill(ok ? 'ok' : 'crit', z.state || '—')}${errorText}${rebuild}`,
     ]);
   });
   if (raidRows.length) out.push(section('hw.raid', 'layers', raidRows.length, table([t('hw.col.array'), t('hw.col.level'), t('hw.col.members'), t('hw.col.state')], raidRows)));

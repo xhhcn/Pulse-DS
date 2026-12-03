@@ -5,7 +5,7 @@
  */
 import { applyI18n, getLang, t, tn } from '../core/i18n';
 import { attr, copyText, esc, flashCopied, glueUnits, sepsHtml } from '../core/dom';
-import { HttpError, SSEClient, adminToken, apiBase, clearAdminToken, errorText, getJSON, redirectToLogin, sendJSON } from '../core/api';
+import { HttpError, SSEClient, adminToken, apiBase, authed, clearAdminToken, errorText, getJSON, redirectToLogin, sendJSON } from '../core/api';
 import { hydrateRemoteIcons, icon } from '../core/icons';
 import { bytes, cleanCpuModel, cpuTopology, dateTime } from '../core/format';
 import { Modal } from '../core/modal';
@@ -707,6 +707,9 @@ function randomToken(len: number, chars: string): string {
   return out;
 }
 
+/** Mirrors maxTCPingTargets on the server and the agent's cap. */
+const MAX_TCPING_TARGETS = 64;
+
 function targetRow(target: { name: string; address: string } = { name: '', address: '' }): HTMLElement {
   const div = document.createElement('div');
   div.className = 'target-row';
@@ -889,13 +892,25 @@ async function saveSettings(): Promise<void> {
       return;
     }
     if (stab === 'tcping') {
-      const interval = parseInt($('s-tcp-interval').value || '60', 10);
+      // The server takes 5–86400 s and at most 64 targets (agents probe no
+      // more): say so here rather than with its English error text.
+      const raw = $('s-tcp-interval').value.trim();
+      const interval = raw === '' ? 60 : Number(raw);
+      if (!Number.isInteger(interval) || interval < 5 || interval > 86400) {
+        showError('settings-error', t('tcping.intervalRange'));
+        $('s-tcp-interval').focus();
+        return;
+      }
       const targets: Array<{ name: string; address: string }> = [];
       document.querySelectorAll<HTMLElement>('#s-tcp-targets .target-row').forEach((r) => {
         const name = (r.querySelector('.t-name') as HTMLInputElement).value.trim();
         const address = (r.querySelector('.t-addr') as HTMLInputElement).value.trim();
         if (address) targets.push({ name: name || address, address });
       });
+      if (targets.length > MAX_TCPING_TARGETS) {
+        showError('settings-error', t('tcping.tooManyTargets', { n: MAX_TCPING_TARGETS }));
+        return;
+      }
       await sendJSON('POST', '/api/tcping/config', { targets, interval_secs: interval });
       toast(t('settings.saved'), 'ok');
       modals.settings.close();
@@ -1092,7 +1107,11 @@ function setupBackup(): void {
 }
 
 function setupMisc(): void {
-  document.getElementById('logout-btn')?.addEventListener('click', () => {
+  document.getElementById('logout-btn')?.addEventListener('click', async () => {
+    // End the session on the server too, so its token stops working at once;
+    // sign out here even when the server cannot be reached.
+    const { url, init } = authed('/api/auth/logout', { method: 'POST', keepalive: true, signal: AbortSignal.timeout(3000) });
+    await fetch(url, init).catch(() => {});
     clearAdminToken();
     window.location.href = '/login?redirect=' + encodeURIComponent('/admin');
   });

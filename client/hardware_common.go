@@ -10,9 +10,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -94,33 +96,65 @@ func markHardwarePushed(t time.Time) {
 
 // ---------------------------------------------------------------- helpers
 
+// darwinToolDirs: where a Mac keeps tools outside launchd's PATH, in the order
+// they are tried.
+var darwinToolDirs = []string{"/opt/pulse-ds/bin", "/opt/local/sbin", "/opt/local/bin", "/opt/homebrew/sbin", "/opt/homebrew/bin", "/usr/local/sbin", "/usr/local/bin"}
+
 func runCmd(name string, args ...string) ([]byte, bool) {
 	if _, err := exec.LookPath(name); err != nil {
-		// Under sudo / launchd the PATH rarely contains Homebrew; look there
-		// too so `brew install smartmontools` is all a Mac needs.
-		found := ""
+		// launchd's PATH holds only the system's directories. Look in the
+		// agent's own (install.sh keeps a root-owned copy of Homebrew's
+		// smartctl there), MacPorts' and Homebrew's too, but run a tool only
+		// from a path nobody but root can change: Homebrew's belongs to the
+		// Mac's user, and the agent runs as root.
+		found, refused := "", ""
 		if runtime.GOOS == "darwin" {
-			for _, dir := range []string{"/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"} {
-				if _, err := os.Stat(dir + "/" + name); err == nil {
-					found = dir + "/" + name
+			for _, dir := range darwinToolDirs {
+				p := dir + "/" + name
+				if rootOnlyPath(p) {
+					found = p
 					break
+				}
+				if refused == "" {
+					if _, err := os.Stat(p); err == nil {
+						refused = p
+					}
 				}
 			}
 		}
 		if found == "" {
+			if refused != "" {
+				logRefusedTool(name, refused)
+			}
 			return nil, false
 		}
 		name = found
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hardwareCmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	// On a timeout the whole process group goes (see runCommandOutput).
+	killProcessGroupOnCancel(cmd)
+	cmd.WaitDelay = commandWaitDelay
+	out, err := cmd.Output()
 	// smartctl returns non-zero exit codes for informational bits while
 	// still printing a full report; keep the output whenever there is any.
 	if len(out) == 0 && err != nil {
 		return nil, false
 	}
 	return out, true
+}
+
+var refusedTools sync.Map
+
+// logRefusedTool says once per tool why a tool that is there is not run: an
+// agent updated in place still points at Homebrew's copy until install.sh
+// copies it to /opt/pulse-ds/bin.
+func logRefusedTool(name, path string) {
+	if _, seen := refusedTools.LoadOrStore(name, true); seen {
+		return
+	}
+	log.Printf("⚠️  %s at %s is not run: someone other than root can change it, and the agent runs as root. Run the install command again to copy it to /opt/pulse-ds/bin.", name, path)
 }
 
 // logHardwareSummary prints, once, what the first snapshot contained so an
@@ -306,4 +340,182 @@ func ssdLifeLeft(name string, normalised, raw int64) (float64, bool) {
 		return pct(normalised)
 	}
 	return 0, false
+}
+
+// ---------------------------------------------------------------- ZFS
+
+var (
+	zpoolNameRe    = regexp.MustCompile(`^\s*pool:\s*(\S+)`)
+	zpoolStateRe   = regexp.MustCompile(`^\s*state:\s*(\S+)`)
+	zpoolPctDoneRe = regexp.MustCompile(`([\d.]+)%\s+done`)
+	// "resilver in progress", or for a dRAID sequential rebuild
+	// "resilver (draid2:5d:24c:2s-0) in progress"; not "resilvered" (done).
+	zpoolResilverRe = regexp.MustCompile(`^scan:\s+resilver\b.*\bin progress\b`)
+	zpoolDataErrRe  = regexp.MustCompile(`^\s*errors:\s*(\d+)\s+data errors`)
+	zpoolVdevTypeRe = regexp.MustCompile(`^(mirror|raidz[123]?|draid[123]?)(?:[:-]|$)`)
+)
+
+// zpoolSections head the vdevs that hold no pool data (logs, caches, spares,
+// special and dedup vdevs do, but they are not the layout).
+var zpoolSections = map[string]bool{"logs": true, "cache": true, "spares": true, "special": true, "dedup": true}
+
+// parseZpoolStatus reads `zpool status` (-p or not): per pool its state, its
+// errors (each device's read, write and checksum errors since they were last
+// cleared, plus data errors), the layout of its data vdevs, their disks
+// online and in all, and a resilver's progress. For example
+//
+//	  pool: tank
+//	 state: DEGRADED
+//	  scan: resilver in progress since Mon Dec  1 10:00:00 2026
+//		300G resilvered, 13.16% done, 04:20:00 to go
+//	config:
+//
+//		NAME          STATE     READ WRITE CKSUM
+//		tank          DEGRADED     0     0     0
+//		  raidz2-0    DEGRADED     0     0     0
+//		    sda       ONLINE       0     0     0
+//		    sdb       FAULTED      3   100     0  too many errors
+//		logs
+//		  nvme0n1p1   ONLINE       0     0     0
+//
+//	errors: No known data errors
+func parseZpoolStatus(text string) []ZFSPool {
+	var pools []ZFSPool
+	var cur *ZFSPool
+	var inScan, inConfig, inData bool
+	poolIndent, vdevIndent := -1, -1
+	var rows []zpoolRow
+	finish := func() {
+		if cur == nil {
+			return
+		}
+		cur.Layout, cur.DevicesTotal, cur.DevicesOnline = zpoolLayout(rows, vdevIndent)
+		pools = append(pools, *cur)
+		cur, rows = nil, nil
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if m := zpoolNameRe.FindStringSubmatch(line); m != nil {
+			finish()
+			cur = &ZFSPool{Name: m[1]}
+			inScan, inConfig, inData = false, false, false
+			poolIndent, vdevIndent = -1, -1
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if m := zpoolStateRe.FindStringSubmatch(line); m != nil && !inConfig {
+			cur.State = strings.ToUpper(m[1])
+			continue
+		}
+		if strings.HasPrefix(trimmed, "scan:") {
+			inScan = zpoolResilverRe.MatchString(trimmed)
+		}
+		if inScan {
+			if m := zpoolPctDoneRe.FindStringSubmatch(trimmed); m != nil {
+				if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+					cur.RebuildPct = &v
+				}
+				inScan = false
+			}
+		}
+		if trimmed == "config:" {
+			inConfig, inScan = true, false
+			continue
+		}
+		if m := zpoolDataErrRe.FindStringSubmatch(line); m != nil {
+			n, _ := strconv.ParseInt(m[1], 10, 64)
+			cur.Errors += n
+			inConfig = false
+			continue
+		}
+		if !inConfig || trimmed == "" || strings.HasPrefix(trimmed, "errors:") {
+			if strings.HasPrefix(trimmed, "errors:") {
+				inConfig = false
+			}
+			continue
+		}
+		f := strings.Fields(trimmed)
+		if f[0] == "NAME" {
+			continue // the header
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if poolIndent < 0 {
+			poolIndent, inData = indent, true // the pool's own row
+		} else if indent <= poolIndent {
+			inData = !zpoolSections[f[0]] && f[0] != cur.Name
+		} else if inData && vdevIndent < 0 {
+			vdevIndent = indent
+		}
+		if len(f) >= 5 { // a section's heading ("logs") and a spare ("sdf AVAIL") have no counts
+			for _, v := range f[2:5] {
+				cur.Errors += zpoolCount(v)
+			}
+		}
+		if inData && indent > poolIndent && len(f) >= 2 {
+			rows = append(rows, zpoolRow{name: f[0], state: strings.ToUpper(f[1]), indent: indent})
+		}
+	}
+	finish()
+	return pools
+}
+
+type zpoolRow struct {
+	name, state string
+	indent      int
+}
+
+// zpoolLayout reads a pool's data vdevs: their layout ("mirror", "raidz2 ×2",
+// "stripe" for plain disks) and their disks, online and in all.
+func zpoolLayout(rows []zpoolRow, vdevIndent int) (layout string, total, online int) {
+	var kinds []string
+	count := map[string]int{}
+	for i, r := range rows {
+		hasChildren := i+1 < len(rows) && rows[i+1].indent > r.indent
+		if r.indent == vdevIndent {
+			kind := "stripe"
+			if m := zpoolVdevTypeRe.FindStringSubmatch(r.name); m != nil {
+				kind = m[1]
+				if kind == "raidz" {
+					kind = "raidz1"
+				}
+			}
+			if count[kind] == 0 {
+				kinds = append(kinds, kind)
+			}
+			count[kind]++
+		}
+		if !hasChildren {
+			total++
+			if r.state == "ONLINE" {
+				online++
+			}
+		}
+	}
+	parts := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		if n := count[k]; n > 1 && k != "stripe" {
+			parts = append(parts, fmt.Sprintf("%s ×%d", k, n))
+		} else {
+			parts = append(parts, k)
+		}
+	}
+	return strings.Join(parts, " + "), total, online
+}
+
+// zpoolCount reads an error count: exact with -p, else perhaps "1.2K".
+func zpoolCount(s string) int64 {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
+	}
+	mult := map[byte]float64{'K': 1e3, 'M': 1e6, 'G': 1e9, 'T': 1e12}
+	if len(s) > 1 {
+		if m, ok := mult[s[len(s)-1]]; ok {
+			if v, err := strconv.ParseFloat(s[:len(s)-1], 64); err == nil {
+				return int64(v * m)
+			}
+		}
+	}
+	return 0
 }

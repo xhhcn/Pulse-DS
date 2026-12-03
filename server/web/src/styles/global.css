@@ -8,13 +8,39 @@
    three weights (400 / 500 / 600), hairline borders, no shadows,
    colour only where it carries meaning (status, thresholds).
    ============================================================ */
+/* The light palette is the base: the light theme and every printout use it.
+   The dark palette below replaces it on screen only, because paper is white
+   (printing dropped the dark backgrounds and kept their light text, so the
+   names and figures came out as the faintest grey on the page). */
 :root {
-  color-scheme: dark light;
+  color-scheme: light;
   --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
   --radius: 8px;
   --radius-lg: 10px;
+  /* Three text levels, the same lightness steps in both themes. --text-3 still
+     reaches 4.5:1 on --surface-2, the darkest surface text sits on. */
+  --border-soft: rgba(0, 0, 0, 0.05);
+  --bg: #f6f6f7;
+  --surface: #ffffff;
+  /* Layers that float over other content (dialogs, menus, toasts) stay this
+     opaque shade even where --surface is translucent (glass mode). */
+  --surface-solid: #ffffff;
+  --surface-2: #f2f2f4;
+  --surface-3: #e6e6ea;
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --scroll-thumb: rgba(0, 0, 0, 0.22);
+  --scroll-thumb-hover: rgba(0, 0, 0, 0.34);
+  --text: #1d1d20;
+  --text-2: #52525b;
+  --text-3: #6e6e78;
+  --track: rgba(0, 0, 0, 0.07);
+  --switch-off: #d6d6dc;
+  --backdrop: rgba(30, 30, 34, 0.4);
+  --focus: rgba(0, 0, 0, 0.45);
+  --selection: rgba(37, 99, 235, 0.18);
   /* Status colours are text colours: one step deeper than the usual 600
      shades so they keep 4.5:1 on white, on --surface-2 and on their own
      pill tint. Bars keep the brighter shades through the -fill tokens. */
@@ -51,68 +77,45 @@
   --series-8: #e34948;
 }
 
-/* Three text levels, the same lightness steps in both themes. --text-3 still
-   reaches 4.5:1 on --surface-2, the darkest surface text sits on. */
-html.dark {
-  color-scheme: dark;
-  --border-soft: rgba(255, 255, 255, 0.045);
-  --bg: #121214;
-  --surface: #18191b;
-  /* Layers that float over other content (dialogs, menus, toasts) stay this
-     opaque shade even where --surface is translucent (glass mode). */
-  --surface-solid: #18191b;
-  --surface-2: #202124;
-  --surface-3: #2a2b2f;
-  --border: rgba(255, 255, 255, 0.07);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --scroll-thumb: rgba(255, 255, 255, 0.18);
-  --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
-  --text: #e8e8ea;
-  --text-2: #a5a5ad;
-  --text-3: #878790;
-  --track: rgba(255, 255, 255, 0.09);
-  --switch-off: #3a3a3f;
-  --backdrop: rgba(0, 0, 0, 0.55);
-  --focus: rgba(255, 255, 255, 0.5);
-  --ok: #4ade80;
-  --warn: #fbbf24;
-  --crit: #f87171;
-  --info: #60a5fa;
-  --bar: #34c27a;
-  --warn-fill: #fbbf24;
-  --high-fill: #fb923c;
-  --crit-fill: #f87171;
-  --selection: rgba(96, 165, 250, 0.3);
-  --series-1: #3987e5;
-  --series-2: #d95926;
-  --series-3: #199e70;
-  --series-4: #c98500;
-  --series-5: #d55181;
-  --series-6: #008300;
-  --series-7: #9085e9;
-  --series-8: #e66767;
-}
-
-html.light {
-  color-scheme: light;
-  --border-soft: rgba(0, 0, 0, 0.05);
-  --bg: #f6f6f7;
-  --surface: #ffffff;
-  --surface-solid: #ffffff;
-  --surface-2: #f2f2f4;
-  --surface-3: #e6e6ea;
-  --border: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.16);
-  --scroll-thumb: rgba(0, 0, 0, 0.22);
-  --scroll-thumb-hover: rgba(0, 0, 0, 0.34);
-  --text: #1d1d20;
-  --text-2: #52525b;
-  --text-3: #6e6e78;
-  --track: rgba(0, 0, 0, 0.07);
-  --switch-off: #d6d6dc;
-  --backdrop: rgba(30, 30, 34, 0.4);
-  --focus: rgba(0, 0, 0, 0.45);
-  --selection: rgba(37, 99, 235, 0.18);
+/* The dark palette, on screen only (see above). */
+@media screen {
+  html.dark {
+    color-scheme: dark;
+    --border-soft: rgba(255, 255, 255, 0.045);
+    --bg: #121214;
+    --surface: #18191b;
+    --surface-solid: #18191b;
+    --surface-2: #202124;
+    --surface-3: #2a2b2f;
+    --border: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --scroll-thumb: rgba(255, 255, 255, 0.18);
+    --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+    --text: #e8e8ea;
+    --text-2: #a5a5ad;
+    --text-3: #878790;
+    --track: rgba(255, 255, 255, 0.09);
+    --switch-off: #3a3a3f;
+    --backdrop: rgba(0, 0, 0, 0.55);
+    --focus: rgba(255, 255, 255, 0.5);
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --crit: #f87171;
+    --info: #60a5fa;
+    --bar: #34c27a;
+    --warn-fill: #fbbf24;
+    --high-fill: #fb923c;
+    --crit-fill: #f87171;
+    --selection: rgba(96, 165, 250, 0.3);
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-4: #c98500;
+    --series-5: #d55181;
+    --series-6: #008300;
+    --series-7: #9085e9;
+    --series-8: #e66767;
+  }
 }
 
 /* A calm tint instead of the browser's saturated default. */
@@ -175,6 +178,11 @@ html.theme-switching *::after {
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-track {
+  background: transparent;
+}
+/* Where two scrollbars meet (the custom-code box): white by default once the
+   scrollbars are styled, a bright square in the dark theme (Safari). */
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 
@@ -849,7 +857,9 @@ html.kb .switch input:focus-visible + span {
   pointer-events: none;
   min-width: 160px;
   padding: 8px 10px;
-  border: 1px solid var(--border);
+  /* The edge of the other floating layers (menus, toasts), so it stands
+     clear of the grid lines it sits on. */
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--surface);
   font-size: 12px;
@@ -2361,56 +2371,205 @@ html.kb .dtable-scroll:focus-visible {
 /* ============================================================
    Glass mode (optional admin toggle) — kept restrained
    ============================================================ */
-/* --bg is the gradient's base colour, so the loading screen and the edges a
-   trackpad overscroll reveals match the page. */
-html.glass-enabled.dark body {
-  background-color: var(--bg);
-  background-image:
-    radial-gradient(ellipse 70% 55% at 5% 5%, rgba(124, 58, 237, 0.2) 0%, transparent 70%),
-    radial-gradient(ellipse 60% 65% at 95% 85%, rgba(59, 130, 246, 0.16) 0%, transparent 70%);
-  background-attachment: fixed;
+/* A screen effect only: printing uses the plain light palette. */
+@media screen {
+  /* --bg is the gradient's base colour, so the loading screen and the edges a
+     trackpad overscroll reveals match the page. */
+  html.glass-enabled.dark body {
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(ellipse 70% 55% at 5% 5%, rgba(124, 58, 237, 0.2) 0%, transparent 70%),
+      radial-gradient(ellipse 60% 65% at 95% 85%, rgba(59, 130, 246, 0.16) 0%, transparent 70%);
+    background-attachment: fixed;
+  }
+  html.glass-enabled.light body {
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(ellipse 70% 55% at 5% 5%, rgba(124, 58, 237, 0.08) 0%, transparent 70%),
+      radial-gradient(ellipse 60% 65% at 95% 85%, rgba(59, 130, 246, 0.07) 0%, transparent 70%);
+    background-attachment: fixed;
+  }
+  html.glass-enabled.dark {
+    --bg: #0d0d12;
+    --surface: rgba(22, 22, 28, 0.6);
+    --surface-2: rgba(255, 255, 255, 0.05);
+    --border: rgba(255, 255, 255, 0.08);
+  }
+  html.glass-enabled.light {
+    --bg: #f4f4f9;
+    --surface: rgba(255, 255, 255, 0.75);
+    /* A dark tint, not a whiter white: hover, selection and chips must still
+       read against the frosted surface. */
+    --surface-2: rgba(0, 0, 0, 0.045);
+    --border: rgba(0, 0, 0, 0.07);
+  }
+  html.glass-enabled .card,
+  html.glass-enabled .login-card,
+  html.glass-enabled .topbar {
+    backdrop-filter: blur(18px) saturate(150%);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
+  }
+  /* Layers that float over other content stay opaque, and so does everything
+     drawn on them: a frosted menu inside a frosted card is not blurred at all in
+     Chromium (its backdrop ends at the card), so the rows behind the sort menu
+     showed through its items, and the chart's lines through its tooltip. */
+  html.glass-enabled .modal-panel,
+  html.glass-enabled .menu,
+  html.glass-enabled .toast {
+    --surface: var(--surface-solid);
+    background-color: var(--surface);
+  }
 }
-html.glass-enabled.light body {
-  background-color: var(--bg);
-  background-image:
-    radial-gradient(ellipse 70% 55% at 5% 5%, rgba(124, 58, 237, 0.08) 0%, transparent 70%),
-    radial-gradient(ellipse 60% 65% at 95% 85%, rgba(59, 130, 246, 0.07) 0%, transparent 70%);
-  background-attachment: fixed;
-}
-html.glass-enabled.dark {
-  --bg: #0d0d12;
-  --surface: rgba(22, 22, 28, 0.6);
-  --surface-2: rgba(255, 255, 255, 0.05);
-  --border: rgba(255, 255, 255, 0.08);
-}
-html.glass-enabled.light {
-  --bg: #f4f4f9;
-  --surface: rgba(255, 255, 255, 0.75);
-  /* A dark tint, not a whiter white: hover, selection and chips must still
-     read against the frosted surface. */
-  --surface-2: rgba(0, 0, 0, 0.045);
-  --border: rgba(0, 0, 0, 0.07);
-}
-html.glass-enabled .card,
-html.glass-enabled .login-card,
-html.glass-enabled .topbar {
-  backdrop-filter: blur(18px) saturate(150%);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-}
-/* Layers that float over other content stay opaque, and so does everything
-   drawn on them: a frosted menu inside a frosted card is not blurred at all in
-   Chromium (its backdrop ends at the card), so the rows behind the sort menu
-   showed through its items, and the chart's lines through its tooltip. */
-html.glass-enabled .modal-panel,
-html.glass-enabled .menu,
-html.glass-enabled .toast {
-  --surface: var(--surface-solid);
-  background-color: var(--surface);
-}
-@media (prefers-reduced-transparency: reduce) {
+@media screen and (prefers-reduced-transparency: reduce) {
   html.glass-enabled.dark,
   html.glass-enabled.light {
     --surface: var(--surface-solid);
+  }
+}
+
+/* "Increase contrast" (macOS, iOS) and the Windows contrast setting: the
+   same design with firmer lines and darker secondary text. Hairlines reach
+   3:1 for inputs and switches, --text-3 takes --text-2's place and --text-2
+   moves towards --text, so the three levels stay apart. */
+@media (prefers-contrast: more) {
+  :root,
+  html.glass-enabled.light {
+    --border-soft: rgba(0, 0, 0, 0.12);
+    --border: rgba(0, 0, 0, 0.24);
+    --border-strong: rgba(0, 0, 0, 0.46);
+    --scroll-thumb: rgba(0, 0, 0, 0.4);
+    --scroll-thumb-hover: rgba(0, 0, 0, 0.55);
+    --text-2: #3f3f46;
+    --text-3: #52525b;
+    --track: rgba(0, 0, 0, 0.16);
+    --switch-off: #8e8e96;
+    --focus: #1d1d20;
+  }
+}
+@media screen and (prefers-contrast: more) {
+  html.dark,
+  html.glass-enabled.dark {
+    --border-soft: rgba(255, 255, 255, 0.12);
+    --border: rgba(255, 255, 255, 0.22);
+    --border-strong: rgba(255, 255, 255, 0.42);
+    --scroll-thumb: rgba(255, 255, 255, 0.36);
+    --scroll-thumb-hover: rgba(255, 255, 255, 0.5);
+    --text-2: #c4c4cc;
+    --text-3: #a5a5ad;
+    --track: rgba(255, 255, 255, 0.18);
+    --switch-off: #6b6b73;
+    --focus: #e8e8ea;
+  }
+  /* Text stays on solid ground. */
+  html.glass-enabled.dark,
+  html.glass-enabled.light {
+    --surface: var(--surface-solid);
+  }
+}
+
+/* Printing and "Save as PDF": the light palette (see :root) on white paper,
+   with the status colours, bars and dots kept, and only what reads on paper:
+   no buttons, search, sort, menus or live indicator. Hairlines are a little
+   firmer, as an 8 % grey line all but disappears from a printed page. An open
+   dialog prints on its own, at full length. */
+@media print {
+  :root {
+    --bg: #ffffff;
+    --border-soft: rgba(0, 0, 0, 0.1);
+    --border: rgba(0, 0, 0, 0.16);
+    --border-strong: rgba(0, 0, 0, 0.28);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  #page {
+    min-height: 0;
+  }
+  /* The paper has margins of its own. */
+  .page-x {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .topbar .icon-btn,
+  .topbar .live,
+  #sort-wrap,
+  .admin-actions,
+  .admin-tools,
+  .modal-head .icon-btn,
+  .modal-foot,
+  .menu,
+  .toast-host,
+  .tp-tip,
+  .gate {
+    display: none !important;
+  }
+  /* The search box (its own rule: a browser without :has() drops it alone). */
+  div:has(> #system-filter-input) {
+    display: none !important;
+  }
+  /* Grid cells keep their columns. */
+  .copy-btn,
+  .a-copy,
+  .a-grip,
+  .h-grip,
+  .a-actions {
+    visibility: hidden;
+  }
+  .stat-strip,
+  .srv-row,
+  .admin-row,
+  .metric-card,
+  .tp-frame,
+  .dtable tr,
+  .sensor-group,
+  .issue {
+    break-inside: avoid;
+  }
+  .section-title {
+    break-after: avoid;
+  }
+  /* Wide tables wrap on paper instead of scrolling sideways. */
+  .dtable-scroll {
+    overflow: visible;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .dtable th,
+  .dtable td,
+  .dtable td .wrap {
+    white-space: normal;
+    min-width: 0;
+  }
+  /* Serial and part numbers may break anywhere; words only between words. */
+  .dtable .mono {
+    overflow-wrap: anywhere;
+  }
+  body.modal-open {
+    overflow: visible;
+    padding-right: 0 !important;
+  }
+  body.modal-open #page > :not(main),
+  body.modal-open main > :not(.modal-root) {
+    display: none;
+  }
+  .modal-root {
+    position: static;
+    display: block;
+    padding: 0;
+  }
+  .modal-backdrop {
+    display: none;
+  }
+  .modal-panel {
+    display: block;
+    max-width: none;
+    max-height: none;
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+    animation: none;
+  }
+  .modal-body {
+    overflow: visible;
   }
 }
 /* Windows High Contrast and other forced colours: the browser repaints every

@@ -277,7 +277,7 @@ const customCodePlaceholder = [
         <div>
           <label class="field-label" for="s-tcp-interval" data-i18n="tcping.interval">Polling interval</label>
           <div class="flex items-center gap-2">
-            <input id="s-tcp-interval" type="number" min="1" class="input w-32" />
+            <input id="s-tcp-interval" type="number" min="5" max="86400" step="1" inputmode="numeric" class="input w-32" />
             <span class="text-[12px] t-3" data-i18n="common.seconds">seconds</span>
           </div>
           <p class="field-hint" data-i18n="tcping.intervalHint"></p>

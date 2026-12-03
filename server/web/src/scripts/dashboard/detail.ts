@@ -302,7 +302,7 @@ export class DetailDialog {
     this.syncTabs(s);
     if (this.tab === 'tcping' && this.tcpingMounted && s.tcpingSig !== this.tcpSig) {
       this.tcpSig = s.tcpingSig;
-      this.tcping.refresh(s.tcpingSig);
+      this.tcping.refresh(s);
     }
     this.syncNav(s.id);
   }

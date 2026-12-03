@@ -167,8 +167,15 @@ type RAIDArray struct {
 
 type ZFSPool struct {
 	Name   string `json:"name"`
-	State  string `json:"state"` // ONLINE, DEGRADED, FAULTED, ...
-	Errors int64  `json:"errors"`
+	State  string `json:"state"`  // ONLINE, DEGRADED, FAULTED, ...
+	Errors int64  `json:"errors"` // read, write and checksum errors, and data errors
+	// From `zpool status` (agents 1.0.15+): the data vdevs' layout ("mirror",
+	// "raidz2 ×2", "stripe"), their disks online and in all, and a resilver's
+	// progress.
+	Layout        string   `json:"layout,omitempty"`
+	DevicesTotal  int      `json:"devices_total,omitempty"`
+	DevicesOnline int      `json:"devices_online,omitempty"`
+	RebuildPct    *float64 `json:"rebuild_pct,omitempty"`
 }
 
 type Sensor struct {
@@ -441,8 +448,20 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 	for _, z := range hw.ZFS {
 		switch strings.ToUpper(z.State) {
 		case "ONLINE", "":
+			if z.RebuildPct != nil {
+				warn.add(fmt.Sprintf("ZFS 池 %s 正在重建 %.1f%%", z.Name, *z.RebuildPct), fmt.Sprintf("ZFS pool %s resilvering %.1f%%", z.Name, *z.RebuildPct))
+			}
 		case "DEGRADED":
-			crit.add(fmt.Sprintf("ZFS 池 %s 降级", z.Name), fmt.Sprintf("ZFS pool %s degraded", z.Name))
+			zh, en := fmt.Sprintf("ZFS 池 %s 降级", z.Name), fmt.Sprintf("ZFS pool %s degraded", z.Name)
+			if z.DevicesTotal > 0 && z.DevicesOnline < z.DevicesTotal {
+				zh += fmt.Sprintf(" %d/%d", z.DevicesOnline, z.DevicesTotal)
+				en += fmt.Sprintf(" %d/%d", z.DevicesOnline, z.DevicesTotal)
+			}
+			if z.RebuildPct != nil {
+				zh += fmt.Sprintf("，重建 %.1f%%", *z.RebuildPct)
+				en += fmt.Sprintf(", resilvering %.1f%%", *z.RebuildPct)
+			}
+			crit.add(zh, en)
 		default:
 			crit.add(fmt.Sprintf("ZFS 池 %s 状态 %s", z.Name, z.State), fmt.Sprintf("ZFS pool %s state %s", z.Name, z.State))
 		}

@@ -1,22 +1,40 @@
 /** Tiny DOM helpers. All dynamic markup goes through esc() / attr(). */
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const SVG_BANNED = /^(script|foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set|handler|listener)$/i;
+
 /**
  * Reduce untrusted SVG markup (operator logo, icon CDN responses) to inert
- * drawing: scripts, foreign content, event handlers and links are removed.
- * Returns null when the input is not a usable <svg>.
+ * drawing, safe for innerHTML; null when it is not a usable <svg>. The
+ * document itself must be an <svg> in the SVG namespace. Elements are judged
+ * by namespace and local name
+ * (an XML document keeps prefixes and case, so <s:script> or <SCRIPT> must
+ * not slip past a test of the written name), and anything outside SVG goes.
+ * On every element, the root included (an onload there was kept): event
+ * handlers, links other than a #fragment or a data: image, and url(…) of
+ * anything else (a paint server fetched from another site learns who views
+ * the page), as are stylesheets that fetch anything.
  */
 export function sanitizeSvg(src: string, size?: number): string | null {
   try {
     const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
-    const svg = doc.querySelector('svg');
-    if (!svg || doc.querySelector('parsererror')) return null;
-    svg.querySelectorAll('script, foreignObject, iframe, object, embed, animate, set').forEach((n) => n.remove());
+    const svg = doc.documentElement;
+    if (!svg || svg.namespaceURI !== SVG_NS || svg.localName !== 'svg' || doc.querySelector('parsererror')) return null;
     svg.querySelectorAll('*').forEach((n) => {
+      if (n.namespaceURI !== SVG_NS || SVG_BANNED.test(n.localName)) n.remove();
+      // A stylesheet that fetches something (@import, url(…) of another site).
+      else if (n.localName.toLowerCase() === 'style' && /@import|url\(\s*['"]?\s*(?!#|data:image\/)/i.test(n.textContent || '')) n.remove();
+    });
+    [svg, ...Array.from(svg.querySelectorAll('*'))].forEach((n) => {
       Array.from(n.attributes).forEach((a) => {
-        const name = a.name.toLowerCase();
-        const val = a.value.trim().toLowerCase();
-        if (name.startsWith('on') || name === 'href' || name === 'xlink:href' || val.startsWith('javascript:')) n.removeAttribute(a.name);
-        else if (name === 'style' && /url\s*\(|expression|javascript:/i.test(val)) n.removeAttribute(a.name);
+        const name = a.localName.toLowerCase();
+        const val = a.value.trim();
+        if (
+          name.startsWith('on') ||
+          (/href|src/.test(name) && !/^#|^data:image\//i.test(val)) ||
+          /javascript:|expression\s*\(/i.test(val) ||
+          /url\(\s*['"]?\s*(?!#|data:image\/)/i.test(val)
+        ) n.removeAttributeNode(a);
       });
     });
     if (size) {

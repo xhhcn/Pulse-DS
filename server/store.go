@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +36,8 @@ const (
 
 // Store represents the persistent storage
 type Store struct {
-	db *bolt.DB
+	db   *bolt.DB
+	path string // the database file; the setup code is written beside it
 }
 
 // openBolt opens the bbolt database with the safer FreelistMapType and a
@@ -111,6 +115,7 @@ func NewStore(dbPath string) (*Store, error) {
 	// quarantine it and start over with an empty DB so that the service can
 	// still come up. The corrupt file is preserved as <path>.corrupt-<ts> for
 	// manual recovery with the `bbolt` CLI.
+	quarantinedTo := ""
 	db, err := openBolt(dbPath)
 	if err != nil {
 		if isDBCorruptionError(err) {
@@ -119,6 +124,7 @@ func NewStore(dbPath string) (*Store, error) {
 			if qerr != nil {
 				return nil, qerr
 			}
+			quarantinedTo = backupPath
 			log.Printf("🗂️  Corrupt database moved aside to %s. Starting with a fresh database.", backupPath)
 			db, err = openBolt(dbPath)
 			if err != nil {
@@ -156,7 +162,30 @@ func NewStore(dbPath string) (*Store, error) {
 
 	log.Printf("✅ Database initialized: %s", dbPath)
 
-	store := &Store{db: db}
+	store := &Store{db: db, path: dbPath}
+	if quarantinedTo != "" {
+		if err := store.lockSetup(quarantinedTo); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to lock the admin setup of the fresh database: %w", err)
+		}
+	}
+	// While the setup is locked (this start replaced a damaged database, or
+	// an earlier one did and no password has been set since), each start
+	// issues a new one-time setup code: the log and a 0600 file beside the
+	// database are the only places it appears.
+	if store.SetupLocked() {
+		if set, _ := store.CheckPasswordSet(); set {
+			_ = store.ClearSetupLock()
+		} else if code, file, err := store.issueSetupCode(); err != nil {
+			log.Printf("⚠️  Admin setup is locked and no setup code could be issued: %v", err)
+		} else {
+			where := ""
+			if file != "" {
+				where = " (also in " + file + ")"
+			}
+			log.Printf("🔒 Admin setup is locked: the database was replaced after it was found damaged, and the first visitor to set a password would own the site. Restore a backup, or set the password with the one-time setup code %s%s on the sign-in page. A restart issues a new code.", code, where)
+		}
+	}
 
 	// One-shot cleanup of orphan buckets left over from older code paths
 	// (a v1 secondary-index experiment that was rolled back to the cursor-seek
@@ -567,15 +596,22 @@ func mergeAdminOwned(dst *SystemMetric, current *SystemMetric) {
 	}
 }
 
+// errSystemGone: an agent wrote for a system that no longer exists.
+var errSystemGone = errors.New("system no longer exists")
+
 // putAgentMetric writes an agent-supplied record inside tx, taking the
 // admin-owned fields from the stored record in the same transaction (see
-// mergeAdminOwned). Unknown systems are stored as-is.
+// mergeAdminOwned). Agents only ever write for systems the admin added; one
+// that is missing here was deleted while the agent's data was on its way,
+// and writing it would bring the system back, history and all.
 func putAgentMetric(bucket *bolt.Bucket, metric SystemMetric) error {
-	if data := bucket.Get([]byte(metric.ID)); data != nil {
-		var current SystemMetric
-		if err := json.Unmarshal(data, &current); err == nil {
-			mergeAdminOwned(&metric, &current)
-		}
+	data := bucket.Get([]byte(metric.ID))
+	if data == nil {
+		return errSystemGone
+	}
+	var current SystemMetric
+	if err := json.Unmarshal(data, &current); err == nil {
+		mergeAdminOwned(&metric, &current)
 	}
 	data, err := json.Marshal(metric)
 	if err != nil {
@@ -1224,7 +1260,31 @@ func (s *Store) GetTCPingConfig() (*TCPingConfig, error) {
 		config.Targets = []TCPingTargetEntry{}
 	}
 
+	normalizeTCPingConfig(&config)
 	return &config, nil
+}
+
+// normalizeTCPingConfig keeps a stored configuration usable whatever wrote
+// it: an interval out of range would panic time.NewTicker in the pollers (the
+// handler refuses one, a legacy or hand-edited record must not crash the
+// server on every start), and padded names or addresses are trimmed (agents
+// compare addresses byte for byte), entries without an address dropped.
+func normalizeTCPingConfig(config *TCPingConfig) {
+	if config.IntervalSecs < 1 {
+		config.IntervalSecs = 60
+	} else if config.IntervalSecs > maxTCPingIntervalSecs {
+		config.IntervalSecs = maxTCPingIntervalSecs
+	}
+	kept := config.Targets[:0]
+	for _, t := range config.Targets {
+		t.Name = strings.TrimSpace(t.Name)
+		t.Address = strings.TrimSpace(t.Address)
+		if t.Address == "" {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	config.Targets = kept
 }
 
 // SaveTCPingConfig saves the tcping configuration
@@ -1256,6 +1316,164 @@ func (s *Store) CheckPasswordSet() (bool, error) {
 		return nil
 	})
 	return exists, err
+}
+
+// SetPasswordIfUnset stores the first admin password, inside one
+// transaction that checks there is none: two first-run setups at once cannot
+// both succeed with the last one winning. false when one was already set.
+func (s *Store) SetPasswordIfUnset(password string) (bool, error) {
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return false, fmt.Errorf("failed to hash password: %w", err)
+	}
+	created := false
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(authBucket))
+		if bucket == nil {
+			return fmt.Errorf("auth bucket not found")
+		}
+		if bucket.Get([]byte(passwordKey)) != nil {
+			return nil
+		}
+		created = true
+		return bucket.Put([]byte(passwordKey), hashedPassword)
+	})
+	return created && err == nil, err
+}
+
+// setupLockKey marks a database made empty because the previous one was
+// damaged (see NewStore): until a password is set with the one-time setup
+// code, the first-run setup is refused (see handleAuthSetup). Without it an
+// anonymous visitor, or a bot watching /api/auth/status, could set the admin
+// password, and with it custom code for every visitor. The address a request
+// comes from cannot stand in for the code: behind the Docker image's nginx,
+// or any reverse proxy on the same machine, every visitor comes from
+// 127.0.0.1.
+const setupLockKey = "setup_locked"
+
+// setupCodeKey holds the SHA-256 of the current setup code; setupCodeFile
+// is the 0600 file beside the database that holds the code itself.
+const (
+	setupCodeKey  = "setup_code_sha256"
+	setupCodeFile = "setup-code.txt"
+	// 32 letters and digits without 0/O and 1/I: 12 of them are 60 bits
+	// (256 is a multiple of 32, so every one is equally likely).
+	setupCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+)
+
+func newSetupCode() (string, error) {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	out := make([]byte, 0, 14)
+	for i, c := range b {
+		if i > 0 && i%4 == 0 {
+			out = append(out, '-')
+		}
+		out = append(out, setupCodeAlphabet[int(c)%len(setupCodeAlphabet)])
+	}
+	return string(out), nil
+}
+
+// normalizeSetupCode: the code as typed, without case, spaces or dashes.
+func normalizeSetupCode(code string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '-' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, strings.ToUpper(strings.TrimSpace(code)))
+}
+
+func setupCodeHash(code string) []byte {
+	sum := sha256.Sum256([]byte(normalizeSetupCode(code)))
+	return []byte(hex.EncodeToString(sum[:]))
+}
+
+// issueSetupCode makes a new setup code (an older one stops working), stores
+// its hash and writes it to setupCodeFile when the directory allows.
+func (s *Store) issueSetupCode() (code, file string, err error) {
+	if code, err = newSetupCode(); err != nil {
+		return "", "", err
+	}
+	if err = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(configBucket))
+		if b == nil {
+			return fmt.Errorf("config bucket not found")
+		}
+		return b.Put([]byte(setupCodeKey), setupCodeHash(code))
+	}); err != nil {
+		return "", "", err
+	}
+	if s.path != "" {
+		file = filepath.Join(filepath.Dir(s.path), setupCodeFile)
+		if abs, err := filepath.Abs(file); err == nil {
+			file = abs // the log names it in full: the default DB path is relative
+		}
+		_ = os.Remove(file)
+		if werr := os.WriteFile(file, []byte(code+"\n"), 0o600); werr != nil {
+			log.Printf("⚠️  could not write %s: %v", file, werr)
+			file = ""
+		}
+	}
+	return code, file, nil
+}
+
+// SetupCodeMatches reports whether code is the current setup code.
+func (s *Store) SetupCodeMatches(code string) bool {
+	if normalizeSetupCode(code) == "" {
+		return false
+	}
+	var want []byte
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		if b := tx.Bucket([]byte(configBucket)); b != nil {
+			want = append([]byte(nil), b.Get([]byte(setupCodeKey))...)
+		}
+		return nil
+	})
+	return len(want) > 0 && subtle.ConstantTimeCompare(setupCodeHash(code), want) == 1
+}
+
+func (s *Store) lockSetup(damagedCopy string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(configBucket))
+		if b == nil {
+			return fmt.Errorf("config bucket not found")
+		}
+		v, _ := json.Marshal(map[string]string{"at": time.Now().UTC().Format(time.RFC3339), "damaged_copy": damagedCopy})
+		return b.Put([]byte(setupLockKey), v)
+	})
+}
+
+// SetupLocked reports whether the first-run setup is locked.
+func (s *Store) SetupLocked() bool {
+	locked := false
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		if b := tx.Bucket([]byte(configBucket)); b != nil {
+			locked = b.Get([]byte(setupLockKey)) != nil
+		}
+		return nil
+	})
+	return locked
+}
+
+// ClearSetupLock removes the lock, its code and the code's file once a
+// password is set.
+func (s *Store) ClearSetupLock() error {
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		if b := tx.Bucket([]byte(configBucket)); b != nil {
+			if err := b.Delete([]byte(setupLockKey)); err != nil {
+				return err
+			}
+			return b.Delete([]byte(setupCodeKey))
+		}
+		return nil
+	})
+	if err == nil && s.path != "" {
+		_ = os.Remove(filepath.Join(filepath.Dir(s.path), setupCodeFile))
+	}
+	return err
 }
 
 // SetPassword sets the admin password (hashed)
@@ -1385,6 +1603,74 @@ func (s *Store) SaveNavbarConfig(config *NavbarConfig) error {
 
 		return bucket.Put([]byte(navbarConfigKey), data)
 	})
+}
+
+// SaveNavbarConfigAndSecret saves the navbar config and, when secret is not
+// empty, gives every system that secret, in one transaction: either all of
+// it is written or none. It used to be one commit per system after the
+// config: a crash in between left the config with the new shared secret and
+// most systems with the old one, saving again did not repair it, and each
+// commit wrote back the whole record as read before the loop, undoing a push
+// or an admin edit (or a deletion) made meanwhile. Only the Secret of each
+// stored record changes here, and the ID of every system whose secret
+// changed is returned. (From upstream Pulse.)
+func (s *Store) SaveNavbarConfigAndSecret(config *NavbarConfig, secret string) ([]string, error) {
+	var changed []string
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		changed = changed[:0]
+		cfg := tx.Bucket([]byte(configBucket))
+		if cfg == nil {
+			return fmt.Errorf("config bucket not found")
+		}
+		data, err := json.Marshal(config)
+		if err != nil {
+			return fmt.Errorf("failed to marshal config: %w", err)
+		}
+		if err := cfg.Put([]byte(navbarConfigKey), data); err != nil {
+			return err
+		}
+		if secret == "" {
+			return nil
+		}
+		systems := tx.Bucket([]byte(bucketName))
+		if systems == nil {
+			return fmt.Errorf("bucket not found")
+		}
+		type update struct {
+			key  []byte
+			data []byte
+		}
+		var updates []update
+		if err := systems.ForEach(func(k, v []byte) error {
+			var m SystemMetric
+			if err := json.Unmarshal(v, &m); err != nil {
+				return nil // not a system record: left alone, as List skips it
+			}
+			if m.Secret == secret {
+				return nil
+			}
+			m.Secret = secret
+			b, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			updates = append(updates, update{append([]byte(nil), k...), b})
+			changed = append(changed, m.ID)
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, u := range updates { // (no Put while ForEach walks the bucket)
+			if err := systems.Put(u.key, u.data); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return changed, nil
 }
 
 // PrivacyConfig represents the privacy configuration

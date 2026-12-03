@@ -96,6 +96,18 @@ export function prefetchTCPingHistory(s: Server): void {
   if (!s.hideTcping && tcpingConfigured()) history(s.id, s.tcpingSig || '').catch(() => {});
 }
 
+/**
+ * Targets the agent reported as skipped: this host has no route of their
+ * address family (an IPv6 target on an IPv4-only host). That is neither
+ * packet loss nor a timeout, and no history is kept for them.
+ */
+export function skippedTargets(s: Server): Set<string> {
+  const d = s.raw?.tcping_data;
+  const out = new Set<string>();
+  if (d && typeof d === 'object') for (const k of Object.keys(d)) if (d[k]?.skipped === true) out.add(k);
+  return out;
+}
+
 function targetName(address: string): string {
   const tg = config?.targets.find((x) => x.address === address);
   return tg?.name || address;
@@ -115,6 +127,10 @@ export function latestLatencyHtml(s: Server): string {
   for (const addr of order) {
     const v = d[addr];
     if (!v) continue;
+    if (v.skipped === true) {
+      parts.push(`<span title="${attr(t('tcping.noRouteHint'))}">${esc(targetName(addr))}\u00a0<span class="t-3">${esc(t('tcping.noRoute'))}</span></span>`);
+      continue;
+    }
     const lat = Number(v.latency);
     const ok = Number.isFinite(lat) && lat > 0 && lat <= LOSS_MS;
     parts.push(`${esc(targetName(addr))}\u00a0${ok ? fmtMs(lat).replace(' ', '\u00a0') : esc(t('tcping.timeout'))}`);
@@ -166,6 +182,7 @@ export class TCPingPanel {
   private layout: Layout | null = null;
   private hover = -1;
   private serverStats: { avg: number; loss: number } | null = null;
+  private skipped = new Set<string>();
   private loading = false;
   private token = 0;
   private observer: ResizeObserver | null = null;
@@ -184,6 +201,7 @@ export class TCPingPanel {
     this.teardown();
     this.systemId = s.id;
     this.sig = s.tcpingSig || '';
+    this.skipped = skippedTargets(s);
     const cfg = await getTCPingConfig();
     if (this.systemId !== s.id) return;
     if (!cfg || !cfg.targets.length) {
@@ -214,9 +232,10 @@ export class TCPingPanel {
   }
 
   /** Called when the server reports a new tcping sample for this system. */
-  async refresh(sig: string): Promise<void> {
-    if (!this.systemId || this.loading) return;
-    this.sig = sig;
+  async refresh(s: Server): Promise<void> {
+    if (!this.systemId || this.systemId !== s.id || this.loading) return;
+    this.sig = s.tcpingSig || '';
+    this.skipped = skippedTargets(s);
     await this.load(true);
   }
 
@@ -230,6 +249,7 @@ export class TCPingPanel {
     this.layout = null;
     this.hover = -1;
     this.serverStats = null;
+    this.skipped = new Set();
   }
 
   /* ---------------- shell ---------------- */
@@ -334,7 +354,8 @@ export class TCPingPanel {
       this.updateStats();
       if (!this.clusters.length) {
         if (incremental && this.layout) return;
-        this.status(esc(t('tcping.noData')));
+        const noRoute = cfg.targets.every((tg) => this.skipped.has(tg.address));
+        this.status(esc(t(noRoute ? 'tcping.noRouteAll' : 'tcping.noData')));
         return;
       }
       this.status('');
@@ -377,7 +398,11 @@ export class TCPingPanel {
         const e = btn.querySelector<HTMLElement>(sel);
         if (e && e.textContent !== v) e.textContent = v;
       };
-      set('[data-tp-latest]', !st.hasLatest ? '—' : st.latest == null ? t('tcping.timeoutShort') : fmtMs(st.latest));
+      const noRoute = !st.count && this.skipped.has(btn.dataset.target || '');
+      set('[data-tp-latest]', noRoute ? t('tcping.noRoute') : !st.hasLatest ? '—' : st.latest == null ? t('tcping.timeoutShort') : fmtMs(st.latest));
+      const title = btn.dataset.title || (btn.dataset.title = btn.title);
+      const want = noRoute ? `${title}\n${t('tcping.noRouteHint')}` : title;
+      if (btn.title !== want) btn.title = want;
       set('[data-tp-avg]', st.count ? fmtMs(st.avg) : '—');
       set('[data-tp-loss]', st.count ? fmtLoss(st.loss) : '—');
     });

@@ -64,13 +64,38 @@ else
     DOWNLOAD_URL="https://github.com/$GITHUB_REPO/releases/download/$VERSION/$BINARY_NAME"
 fi
 
-if ! wget -q --show-progress "$DOWNLOAD_URL" -O "$INSTALL_DIR/pulse-ds-server"; then
+# Download next to the installed binary and swap it in: writing over a
+# running executable fails with "Text file busy", so an in-place upgrade
+# used to abort here.
+case "$DOWNLOAD_URL" in
+    https://*) ;;
+    *) print_message "$RED" "❌ Refusing to download over a non-HTTPS URL: $DOWNLOAD_URL"; exit 1 ;;
+esac
+# fetch_https URL DEST: curl when present (minimal RHEL/Rocky images have no
+# wget), wget otherwise; both refuse plain HTTP, including on redirects.
+fetch_https() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        case "$1" in https://*) ;; *) return 1 ;; esac
+        wget -q --tries=3 --timeout=120 "$1" -O "$2"
+    else
+        print_message "$RED" "❌ Neither curl nor wget found. Please install one of them."
+        return 1
+    fi
+}
+if ! fetch_https "$DOWNLOAD_URL" "$INSTALL_DIR/pulse-ds-server.new"; then
+    rm -f "$INSTALL_DIR/pulse-ds-server.new"
     print_message "$RED" "❌ Failed to download binary"
     print_message "$YELLOW" "   URL: $DOWNLOAD_URL"
     exit 1
 fi
 
-chmod +x "$INSTALL_DIR/pulse-ds-server"
+chmod +x "$INSTALL_DIR/pulse-ds-server.new"
+if [ -f "$INSTALL_DIR/pulse-ds-server" ]; then
+    cp -f "$INSTALL_DIR/pulse-ds-server" "$INSTALL_DIR/pulse-ds-server.bak"
+fi
+mv -f "$INSTALL_DIR/pulse-ds-server.new" "$INSTALL_DIR/pulse-ds-server"
 print_message "$GREEN" "✅ Binary downloaded and made executable"
 
 # Drop the migration helper scripts (backup / restore / migrate) into
@@ -87,28 +112,66 @@ if [ "$VERSION" = "latest" ]; then
 else
     SCRIPT_BASE="https://raw.githubusercontent.com/$GITHUB_REPO/$VERSION/scripts"
 fi
+# The helpers are staged in a private temp dir and moved into place only
+# when all three downloaded, so a transient failure during an upgrade keeps
+# the previous working copies (and the CLI symlinks) intact.
 SCRIPTS_OK=true
+SCRIPTS_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pulse-scripts.XXXXXX")"
+chmod 700 "$SCRIPTS_TMP"
 for s in backup.sh restore.sh migrate.sh; do
-    if ! wget -q "$SCRIPT_BASE/$s" -O "$INSTALL_DIR/scripts/$s"; then
+    if ! fetch_https "$SCRIPT_BASE/$s" "$SCRIPTS_TMP/$s"; then
         SCRIPTS_OK=false
         break
     fi
-    chmod +x "$INSTALL_DIR/scripts/$s"
+    chmod +x "$SCRIPTS_TMP/$s"
 done
 if $SCRIPTS_OK; then
+    mv -f "$SCRIPTS_TMP/backup.sh" "$SCRIPTS_TMP/restore.sh" "$SCRIPTS_TMP/migrate.sh" "$INSTALL_DIR/scripts/"
     ln -sf "$INSTALL_DIR/scripts/migrate.sh" /usr/local/bin/pulse-ds-migrate
     ln -sf "$INSTALL_DIR/scripts/backup.sh"  /usr/local/bin/pulse-ds-backup
     ln -sf "$INSTALL_DIR/scripts/restore.sh" /usr/local/bin/pulse-ds-restore
     print_message "$GREEN" "✅ Migration helpers installed to $INSTALL_DIR/scripts"
     print_message "$GREEN" "   CLI shortcuts: pulse-ds-migrate / pulse-ds-backup / pulse-ds-restore"
 else
-    rm -f "$INSTALL_DIR/scripts/backup.sh" "$INSTALL_DIR/scripts/restore.sh" "$INSTALL_DIR/scripts/migrate.sh"
-    print_message "$YELLOW" "⚠️  Could not fetch migration helpers (non-fatal) — rerun installer later."
+    print_message "$YELLOW" "⚠️  Could not fetch migration helpers (non-fatal) — existing copies, if any, were kept; rerun installer later."
 fi
+rm -rf "$SCRIPTS_TMP"
 
 # Create systemd service
 print_message "$YELLOW" "⚙️  Creating systemd service..."
-cat > /etc/systemd/system/$SERVICE_NAME.service << EOF
+# An upgrade rewrites the unit: keep the settings of the existing one
+# (TLS_CERT / TLS_KEY, TRUSTED_PROXIES, a changed PORT or DB_PATH, an
+# EnvironmentFile), which used to be lost here. Drop-ins made with
+# "systemctl edit" live elsewhere and are not touched.
+UNIT_FILE="/etc/systemd/system/$SERVICE_NAME.service"
+ENV_LINES=""
+if [ -f "$UNIT_FILE" ]; then
+    ENV_LINES="$(grep -E '^[[:space:]]*(Environment|EnvironmentFile)=' "$UNIT_FILE" | sed 's/^[[:space:]]*//' || true)"
+fi
+if [ -n "$ENV_LINES" ]; then
+    print_message "$GREEN" "   Keeping $(printf '%s\n' "$ENV_LINES" | wc -l | tr -d ' ') Environment line(s) from the existing service file"
+fi
+if ! printf '%s\n' "$ENV_LINES" | grep -q 'PORT='; then
+    ENV_LINES="$(printf 'Environment="PORT=8018"\n%s' "$ENV_LINES")"
+fi
+# The sandbox below makes everything but data/ read-only: a DB_PATH kept
+# from the old unit that lies elsewhere gets its directory opened as well.
+EXTRA_RW=""
+DB_PATH_SET="$(printf '%s\n' "$ENV_LINES" | grep -o 'DB_PATH=[^" ]*' | tail -n 1 | cut -d= -f2-)"
+if [ -n "$DB_PATH_SET" ]; then
+    case "$DB_PATH_SET" in
+        "$INSTALL_DIR/data/"*|data/*|./data/*) ;;
+        /*) EXTRA_RW="ReadWritePaths=-$(dirname "$DB_PATH_SET")" ;;
+    esac
+fi
+# What the summary below prints: the kept port, and https when TLS is set.
+SHOW_PORT="$(printf '%s\n' "$ENV_LINES" | grep -o 'PORT=[0-9]*' | tail -n 1 | cut -d= -f2)"
+SHOW_PORT="${SHOW_PORT:-8018}"
+SHOW_SCHEME=http
+if printf '%s\n' "$ENV_LINES" | grep -q 'TLS_CERT='; then
+    SHOW_SCHEME=https
+fi
+cat > "$UNIT_FILE" << EOF
 [Unit]
 Description=Pulse-DS Server (Standalone)
 After=network.target
@@ -117,14 +180,36 @@ After=network.target
 Type=simple
 User=root
 WorkingDirectory=$INSTALL_DIR
+# Recreates data/ if it was deleted: the sandbox below can no longer create it
+# (/opt/pulse-ds is read-only there). "+" runs this one command unsandboxed, and
+# the "-" on ReadWritePaths lets the sandbox be built while data/ is missing.
+ExecStartPre=+/bin/mkdir -p $INSTALL_DIR/data
 ExecStart=$INSTALL_DIR/pulse-ds-server
 Restart=always
 RestartSec=5
-Environment="PORT=8018"
+$ENV_LINES
 # Serve HTTPS directly (also enables HSTS). Prefer this or a TLS-terminating
 # reverse proxy: agents push hardware inventories and secrets over this link.
 #Environment="TLS_CERT=/etc/pulse/fullchain.pem"
 #Environment="TLS_KEY=/etc/pulse/privkey.pem"
+# Sandboxing: the server only needs the network and its own data directory.
+# Everything else is read-only or hidden, so a flaw in the server cannot be
+# turned into a full-system foothold. Only data/ is writable, not all of
+# $INSTALL_DIR: the agent installer puts its binary and update.sh there too,
+# and those run as root outside any sandbox. (A DB_PATH outside data/ needs
+# its own ReadWritePaths= line.)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-$INSTALL_DIR/data
+$EXTRA_RW
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # Log to systemd journal (auto-managed)
 StandardOutput=journal
 StandardError=journal
@@ -138,9 +223,9 @@ EOF
 systemctl daemon-reload
 print_message "$GREEN" "✅ Systemd service created"
 
-# Start service
+# Start (or restart, when upgrading a running install) the service
 print_message "$YELLOW" "🚀 Starting Pulse Server..."
-systemctl start $SERVICE_NAME
+systemctl restart $SERVICE_NAME
 systemctl enable $SERVICE_NAME
 
 # Wait a moment for service to start
@@ -158,8 +243,8 @@ if systemctl is-active --quiet $SERVICE_NAME; then
     print_message "$GREEN" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
     print_message "$YELLOW" "📍 Access your dashboard:"
-    print_message "$GREEN" "   http://$SERVER_IP:8018"
-    print_message "$GREEN" "   http://localhost:8018 (if local)"
+    print_message "$GREEN" "   $SHOW_SCHEME://$SERVER_IP:$SHOW_PORT"
+    print_message "$GREEN" "   $SHOW_SCHEME://localhost:$SHOW_PORT (if local)"
     echo ""
     print_message "$YELLOW" "🔧 Useful commands:"
     print_message "$GREEN" "   sudo systemctl status $SERVICE_NAME   # Check status"

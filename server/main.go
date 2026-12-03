@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -160,8 +161,36 @@ func streamSnapshot(metrics []SystemMetric) []streamMetric {
 
 // TCPingTargetData represents the latest tcping data for a specific target
 type TCPingTargetData struct {
-	Latency   float64   `json:"latency"`   // Latest tcping latency in ms
-	Timestamp time.Time `json:"timestamp"` // Latest tcping timestamp
+	Latency   float64   `json:"latency"`           // Latest tcping latency in ms (0 and meaningless when Skipped)
+	Timestamp time.Time `json:"timestamp"`         // Latest tcping timestamp
+	Skipped   bool      `json:"skipped,omitempty"` // Probe not attempted on this host (no measurement, no history row)
+}
+
+const (
+	// maxTCPingTargets mirrors the agent's cap (client/main.go): a longer
+	// list would be cut short on every agent without a word, so the admin is
+	// told at save time instead.
+	maxTCPingTargets = 64
+	// maxTCPingIntervalSecs mirrors the agent's cap too. Without an upper
+	// bound a huge interval overflowed time.Duration into a negative value
+	// and time.NewTicker panicked, again on every restart.
+	maxTCPingIntervalSecs = 86400
+	// minTCPingIntervalSecs: below it the history outgrows what the server
+	// is built for (100 servers × 3 targets every second are 26 M rows a
+	// day). A shorter interval is refused when saved; one already stored
+	// keeps working until the next save.
+	minTCPingIntervalSecs = 5
+	// maxTCPingResultsPerPush bounds one push's backlog.
+	maxTCPingResultsPerPush = 600
+	// maxTCPingLatencyMs bounds a reported latency to ten minutes: beyond
+	// it, or NaN, infinite or negative, a value is not a measurement (two
+	// latencies near -1.8e308 made a host's average -Inf and its history
+	// answer 500 for a day).
+	maxTCPingLatencyMs = 600000.0
+)
+
+func validLatency(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxTCPingLatencyMs
 }
 
 // TCPing statistics
@@ -695,6 +724,22 @@ type ClientInfo struct {
 	// successfully (in-memory only). The tcping loop uses it to tell a fresh
 	// UpdatedAt written by our own poll from one written by a push.
 	LastPollAt time.Time `json:"-"`
+	// RegisteredAt is when this entry was made (in-memory only): a client is
+	// not pulled until registerPollGrace has passed since (see pollWaits).
+	RegisteredAt time.Time `json:"-"`
+}
+
+// registerPollGrace: an agent with a listening port registers about 1 s
+// after it starts and pushes a few seconds later; a pull in between (the
+// poll loop saw an address and no push yet) sent the agent's secret over
+// plain HTTP, since a pull URL is always http://. Waiting this long after a
+// registration, an agent that pushes is a push client before any pull; a
+// pull-only agent is pulled after it. (From upstream Pulse.)
+const registerPollGrace = 20 * time.Second
+
+// pollWaits: the client has just registered, so it is not pulled yet.
+func pollWaits(c ClientInfo, now time.Time) bool {
+	return !c.PushMode && !c.RegisteredAt.IsZero() && now.Sub(c.RegisteredAt) < registerPollGrace
 }
 
 // ClientTCPingResult is a single TCPing measurement sent by the client in push mode.
@@ -708,6 +753,7 @@ type ClientTCPingResult struct {
 	Target     string    `json:"target"`  // e.g. "8.8.8.8:53"
 	Latency    float64   `json:"latency"` // milliseconds; 0 if failed
 	Success    bool      `json:"success"`
+	Skipped    bool      `json:"skipped,omitempty"` // probe not attempted on this host (agents 1.0.15+)
 	MeasuredAt time.Time `json:"measured_at,omitempty"`
 }
 
@@ -801,20 +847,15 @@ func NewClientRegistry() *ClientRegistry {
 	}
 }
 
-// buildURL constructs a proper HTTP URL for an IP address
-// IPv6 addresses must be enclosed in square brackets
+// buildURL constructs the HTTP URL the server polls an agent at.
 func buildURL(ip, port string) string {
-	if ip == "" {
+	if ip == "" || port == "" {
+		// (an empty port made "http://ip:", which Go dials on port 80)
 		return ""
 	}
-	// Use net.ParseIP to accurately detect IPv6 addresses
-	parsedIP := net.ParseIP(ip)
-	if parsedIP != nil && parsedIP.To4() == nil {
-		// IPv6 address - wrap in square brackets
-		return fmt.Sprintf("http://[%s]:%s", ip, port)
-	}
-	// IPv4 address - use as is
-	return fmt.Sprintf("http://%s:%s", ip, port)
+	// net.JoinHostPort brackets IPv6 literals. The port was validated at
+	// registration, so the result is always "http://host:port".
+	return "http://" + net.JoinHostPort(ip, port)
 }
 
 func (r *ClientRegistry) Register(id, name, port, ip, ipv6 string) {
@@ -860,6 +901,7 @@ func (r *ClientRegistry) Register(id, name, port, ip, ipv6 string) {
 	var lastPushAt time.Time
 	var lastPollAt time.Time
 	var cachedSecret string
+	registeredAt := time.Now()
 
 	if exists && existingClient != nil {
 		// --- WorkingURL: keep if it still matches a valid URL ---
@@ -888,6 +930,9 @@ func (r *ClientRegistry) Register(id, name, port, ip, ipv6 string) {
 		// between Register returning and that assignment, a concurrent pollClient
 		// could run with an empty secret, causing spurious 401 errors.
 		cachedSecret = existingClient.Secret
+		if !existingClient.RegisteredAt.IsZero() {
+			registeredAt = existingClient.RegisteredAt
+		}
 	}
 
 	r.clients[id] = &ClientInfo{
@@ -903,6 +948,8 @@ func (r *ClientRegistry) Register(id, name, port, ip, ipv6 string) {
 		LastPushAt: lastPushAt,
 		LastPollAt: lastPollAt,
 		Secret:     cachedSecret, // caller (handleClientRegister) will overwrite with DB value
+
+		RegisteredAt: registeredAt,
 	}
 
 	// Log the "no reachable URL" condition once per transition, not on every
@@ -964,8 +1011,19 @@ func (r *ClientRegistry) UpdateWorkingURL(id, workingURL string) {
 	}
 }
 
-// UpdatePushState marks a client as using push mode and records the push timestamp
-// Called by handleClientPush each time a push payload is successfully received
+// MarkPushMode marks a client as pushing (never polled) without counting a
+// push: handleClientPush calls it on arrival and UpdatePushState once the
+// push is stored, so a push the disk refused does not keep the row online.
+func (r *ClientRegistry) MarkPushMode(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if client, exists := r.clients[id]; exists && client != nil {
+		client.PushMode = true
+	}
+}
+
+// UpdatePushState marks a client as using push mode and records the push
+// timestamp. Called by handleClientPush once a push has been stored.
 func (r *ClientRegistry) UpdatePushState(id string, lastPushAt time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1250,6 +1308,13 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
+	mux.HandleFunc("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			handleAuthLogout(w, r)
+		} else {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
 	mux.HandleFunc("/api/auth/change-password", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			handleAuthChangePassword(store, w, r)
@@ -1337,11 +1402,11 @@ func main() {
 
 		// API routes, embedded files and SPA fallbacks; caching, compression
 		// and validators are described on staticHandler (static.go).
-		handler = corsMiddleware(cdnFriendlyMiddleware(newStaticHandler(distFS, mux)))
+		handler = corsMiddleware(readDeadlineMiddleware(cdnFriendlyMiddleware(newStaticHandler(distFS, mux))))
 	} else {
 		// Docker mode: only serve API (Nginx handles static files)
 		log.Printf("🌐 Backend listening on %s (Docker mode - Nginx serves frontend)", addr)
-		handler = corsMiddleware(cdnFriendlyMiddleware(mux))
+		handler = corsMiddleware(readDeadlineMiddleware(cdnFriendlyMiddleware(mux)))
 	}
 
 	srv := &http.Server{
@@ -1442,10 +1507,6 @@ func main() {
 	log.Println("👋 Shutdown complete")
 }
 
-func handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
 func handleSSE(store *Store, broker *SSEBroker, w http.ResponseWriter, r *http.Request) {
 	// Determine the subscriber's admin status first. Anyone with a valid admin
 	// session (cookie / Authorization header / admin_token query param) is an
@@ -1461,6 +1522,12 @@ func handleSSE(store *Store, broker *SSEBroker, w http.ResponseWriter, r *http.R
 	// ultimately have to reconnect, and the new connection will be
 	// re-authorised from scratch.
 	isAdmin := isAuthenticated(r)
+	// The token this stream was admitted with, checked again while it runs.
+	sessionToken := ""
+	if isAdmin {
+		sessionToken = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	streamShareToken := r.URL.Query().Get("token")
 	if !isAdmin {
 		// EventSource cannot send an Authorization header, so admin sessions
 		// identify themselves to SSE via the admin_token query parameter.
@@ -1483,6 +1550,7 @@ func handleSSE(store *Store, broker *SSEBroker, w http.ResponseWriter, r *http.R
 			authTokensMu.Unlock()
 			if exists && time.Now().Before(expiry) {
 				isAdmin = true
+				sessionToken = adminToken
 			}
 		}
 	}
@@ -1648,6 +1716,13 @@ func handleSSE(store *Store, broker *SSEBroker, w http.ResponseWriter, r *http.R
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
 
+	// Admission was decided once, above, and a stream can stay open for
+	// hours: re-check it now and then, so a revoked session (a password
+	// change, a logout), privacy mode switched on, or a revoked or expired
+	// share link ends the stream instead of feeding it until the tab closes.
+	reauth := time.NewTicker(sseReauthInterval)
+	defer reauth.Stop()
+
 	// Listen for client disconnect and broker messages
 	ctx := r.Context()
 	for {
@@ -1669,8 +1744,35 @@ func handleSSE(store *Store, broker *SSEBroker, w http.ResponseWriter, r *http.R
 			if !writeEvent(": ping\n\n") {
 				return
 			}
+		case <-reauth.C:
+			if !sseStillAuthorised(store, isAdmin, sessionToken, streamShareToken) {
+				return
+			}
 		}
 	}
+}
+
+// sseReauthInterval is how often an open stream re-checks the session or
+// share token it was admitted with. A variable so tests can shorten it.
+var sseReauthInterval = 30 * time.Second
+
+// sseStillAuthorised re-evaluates a live stream's admission: an admin stream
+// ends when its session is revoked or expires; a public stream ends when
+// privacy mode is on and its share token is absent, changed or expired. The
+// browser reconnects and is authorised from scratch.
+func sseStillAuthorised(store *Store, isAdmin bool, sessionToken, shareToken string) bool {
+	if isAdmin {
+		authTokensMu.Lock()
+		expiry, ok := authTokens[sessionToken]
+		authTokensMu.Unlock()
+		return ok && time.Now().Before(expiry)
+	}
+	cfg, err := store.GetPrivacyConfig()
+	if err != nil || cfg == nil || !cfg.Enabled {
+		return true
+	}
+	return shareToken != "" && cfg.ShareToken != "" && secretEqual(shareToken, cfg.ShareToken) &&
+		!cfg.TokenExpires.IsZero() && time.Now().Before(cfg.TokenExpires)
 }
 
 // buildMetricsSnapshot assembles the same enriched metrics list that
@@ -2216,10 +2318,15 @@ func handleIngestMetric(store *Store, broker *SSEBroker, w http.ResponseWriter, 
 	var saveErr error
 	if isFromClient {
 		saveErr = store.UpsertFromAgent(metric)
+		noteAgentSave(saveErr)
 	} else {
 		saveErr = store.Upsert(metric)
 	}
 	if saveErr != nil {
+		if errors.Is(saveErr, errSystemGone) {
+			http.Error(w, "system not found", http.StatusNotFound)
+			return
+		}
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2332,6 +2439,21 @@ func handleClientRegister(store *Store, registry *ClientRegistry, w http.Respons
 		return
 	}
 
+	// The port is spliced into the URL the server polls. Anything but a
+	// plain port number ("1@10.0.0.1:80", "80/x?a=") would point the poll,
+	// and the secret it carries, at a host of the caller's choosing.
+	payload.Port = strings.TrimSpace(payload.Port)
+	if payload.Port == "0" {
+		payload.Port = "" // no listener (push mode), as agents since 1.0.0 send it
+	}
+	if payload.Port != "" {
+		if p, convErr := strconv.Atoi(payload.Port); convErr != nil || p < 1 || p > 65535 {
+			log.Printf("❌ Client registration failed: invalid port %q for ID %q", payload.Port, payload.ID)
+			http.Error(w, "port must be a number between 1 and 65535", http.StatusBadRequest)
+			return
+		}
+	}
+
 	// Verify that the server ID exists in the database
 	// NOTE: We always read from DB (not registry cache) to ensure:
 	// 1. System existence is always verified against the authoritative source
@@ -2380,12 +2502,19 @@ func handleClientRegister(store *Store, registry *ClientRegistry, w http.Respons
 	// Apply NAT IP fixup: if the reported IPv4 is absent or private, derive it
 	// from the connection source IP (same logic as handleClientPush).
 	// getClientIP uses forwarded headers only when the immediate peer is trusted.
+	// A private address is never kept: the server polls what is stored here,
+	// and a private one would point those requests (and the secret they carry)
+	// into the server's own network.
+	srcIP := net.ParseIP(getClientIP(r))
+	srcUsable := srcIP != nil && !isPrivateIP(srcIP) && !isTrustedProxyIP(srcIP)
 	if isPrivateIPStr(ip) {
-		if srcIP := getClientIP(r); srcIP != "" {
-			if parsed := net.ParseIP(srcIP); parsed != nil && parsed.To4() != nil && !isPrivateIP(parsed) {
-				ip = srcIP
-			}
+		ip = ""
+		if srcUsable && srcIP.To4() != nil {
+			ip = srcIP.String()
 		}
+	}
+	if ipv6 == "" && srcUsable && srcIP.To4() == nil {
+		ipv6 = srcIP.String() // the agent reached us over IPv6
 	}
 
 	// Validate IPv4: if it's not a valid IPv4, clear it
@@ -2411,6 +2540,11 @@ func handleClientRegister(store *Store, registry *ClientRegistry, w http.Respons
 		parsedIP := net.ParseIP(ipv6)
 		if parsedIP == nil || parsedIP.To4() != nil {
 			// Invalid IPv6 format or it's actually an IPv4 address, clear it
+			ipv6 = ""
+		} else if isPrivateIP(parsedIP) {
+			// The server polls this address as well, so the IPv4 rule
+			// applies: no local, private or unspecified address ("::"
+			// would reach the server's own loopback).
 			ipv6 = ""
 		}
 	}
@@ -2467,6 +2601,12 @@ func handleClientPush(store *Store, registry *ClientRegistry, ipCache *IPCountry
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
 		return
+	}
+	// One push delivers at most maxTCPingResultsPerPush samples, the newest
+	// (agents queue 500 while the server is away): the body limit alone let
+	// some 20,000 through, each looked up inside one write transaction.
+	if len(payload.TCPingResults) > maxTCPingResultsPerPush {
+		payload.TCPingResults = payload.TCPingResults[len(payload.TCPingResults)-maxTCPingResultsPerPush:]
 	}
 
 	clientID := strings.TrimSpace(payload.ID)
@@ -2527,7 +2667,8 @@ func handleClientPush(store *Store, registry *ClientRegistry, ipCache *IPCountry
 		// concurrent Register calls that would replace the ClientInfo pointer.
 		registry.UpdateSecret(clientID, existing.Secret)
 	}
-	registry.UpdatePushState(clientID, now)
+	// Push mode now (never polled); the push itself counts once it is stored.
+	registry.MarkPushMode(clientID)
 
 	// Resolve location without ever blocking the push (see resolveLocation).
 	payload.Location = resolveLocation(ipCache, existing, payload.Location, payload.IPv4, payload.IPv6)
@@ -2616,6 +2757,15 @@ func handleClientPush(store *Store, registry *ClientRegistry, ipCache *IPCountry
 		// replaced by the first sample, so a stale future-dated value can never
 		// freeze the card.
 		latestWritten := make(map[string]struct{})
+		// replaceLatest decides whether a sample may become the target's
+		// "latest" entry: the batch's first one always, later ones if not
+		// older. Successes and skipped markers follow the same rule.
+		replaceLatest := func(target string, ts time.Time) bool {
+			if _, written := latestWritten[target]; !written {
+				return true
+			}
+			return !ts.Before(tcpingData[target].Timestamp)
+		}
 		for _, tr := range payload.TCPingResults {
 			if tr.Target == "" || !targetAllowed(tr.Target) {
 				continue
@@ -2624,14 +2774,29 @@ func handleClientPush(store *Store, registry *ClientRegistry, ipCache *IPCountry
 			if !keep {
 				continue
 			}
+			if tr.Success && !validLatency(tr.Latency) {
+				tr.Success = false // not a measurement: recorded as a failure
+			}
+			if tcpingData == nil {
+				tcpingData = make(map[string]TCPingTargetData)
+			}
+			// A probe this host could not attempt at all (an IPv6 target on
+			// a machine without IPv6) is not a lost packet: it stays out of
+			// the history, which the loss figures are drawn from, and only
+			// marks the latest entry. A success wins over a contradictory
+			// skipped flag: that probe was evidently attempted.
+			if tr.Skipped && !tr.Success {
+				if replaceLatest(tr.Target, ts) {
+					tcpingData[tr.Target] = TCPingTargetData{Timestamp: ts, Skipped: true}
+					latestWritten[tr.Target] = struct{}{}
+				}
+				continue
+			}
 			var latencyPtr *float64
 			if tr.Success {
 				l := tr.Latency
 				latencyPtr = &l
-				if tcpingData == nil {
-					tcpingData = make(map[string]TCPingTargetData)
-				}
-				if _, written := latestWritten[tr.Target]; !written || !ts.Before(tcpingData[tr.Target].Timestamp) {
+				if replaceLatest(tr.Target, ts) {
 					tcpingData[tr.Target] = TCPingTargetData{
 						Latency:   tr.Latency,
 						Timestamp: ts,
@@ -2682,10 +2847,17 @@ func handleClientPush(store *Store, registry *ClientRegistry, ipCache *IPCountry
 	}
 	applyHardware(&metric, payload.Hardware, existing)
 
-	if err := store.SaveClientPushBatch(metric, batchedResults); err != nil {
+	err = store.SaveClientPushBatch(metric, batchedResults)
+	noteAgentSave(err)
+	if err != nil {
+		if errors.Is(err, errSystemGone) {
+			http.Error(w, "system not found", http.StatusNotFound)
+			return
+		}
 		http.Error(w, "failed to save metrics", http.StatusInternalServerError)
 		return
 	}
+	registry.UpdatePushState(clientID, now)
 
 	if len(batchedResults) > 0 {
 		invalidateTCPingCache(clientID)
@@ -2826,8 +2998,12 @@ func startClientPolling(ctx context.Context, store *Store, broker *SSEBroker, re
 				continue
 			}
 
-			// Pull-mode clients: skip those with no reachable URL.
+			// Pull-mode clients: skip those with no reachable URL, and those
+			// that have just registered (an agent that pushes has not yet).
 			if client.URL == "" && client.URL6 == "" {
+				continue
+			}
+			if pollWaits(client, time.Now()) {
 				continue
 			}
 
@@ -3314,7 +3490,9 @@ func pollClient(store *Store, client *ClientInfo, ipCache *IPCountryCache) bool 
 
 	// Agent write: admin-owned fields are merged from the stored record
 	// inside the transaction so a concurrent admin edit is never reverted.
-	if err := store.UpsertFromAgent(metric); err != nil {
+	err = store.UpsertFromAgent(metric)
+	noteAgentSave(err)
+	if err != nil {
 		return false
 	}
 	if globalClientRegistry != nil {
@@ -3352,8 +3530,17 @@ func isPrivateIP(ip net.IP) bool {
 		return true
 	}
 
+	// Unspecified (0.0.0.0, ::): dialling it reaches this host's loopback
+	if ip.IsUnspecified() {
+		return true
+	}
+
 	// Check IPv4 private ranges
 	if ip4 := ip.To4(); ip4 != nil {
+		// "This network": 0.0.0.0/8
+		if ip4[0] == 0 {
+			return true
+		}
 		// Loopback: 127.0.0.0/8
 		if ip4[0] == 127 {
 			return true
@@ -4096,6 +4283,7 @@ type TCPingResultPayload struct {
 	Target   string  `json:"target"` // Target address (e.g., "8.8.8.8:53")
 	Latency  float64 `json:"latency"`
 	Success  bool    `json:"success"`
+	Skipped  bool    `json:"skipped,omitempty"` // not attempted on this host: no history row
 	Error    string  `json:"error,omitempty"`
 }
 
@@ -4103,6 +4291,7 @@ type TCPingResultPayload struct {
 type TCPingResponse struct {
 	Latency float64 `json:"latency"`
 	Success bool    `json:"success"`
+	Skipped bool    `json:"skipped,omitempty"` // not attempted on this host: no history row
 	Error   string  `json:"error,omitempty"`
 }
 
@@ -4146,12 +4335,18 @@ func handleTCPingResult(store *Store, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A probe the host could not attempt is not a lost packet: no history row.
+	if payload.Skipped && !payload.Success {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+
 	// Save result regardless of success/failure (nil latency for failures)
 	var latency *float64
-	if payload.Success {
+	if payload.Success && validLatency(payload.Latency) {
 		latency = &payload.Latency
 	} else {
-		latency = nil // nil indicates timeout/failure
+		latency = nil // nil indicates timeout/failure (or a bogus latency)
 	}
 
 	result := TCPingResult{
@@ -4238,6 +4433,28 @@ func handleGetTCPingHistory(store *Store, w http.ResponseWriter, r *http.Request
 	if clientID == "" {
 		http.Error(w, "client_id is required", http.StatusBadRequest)
 		return
+	}
+	// Answer for hosts and targets that do not exist before reading anything:
+	// each read walks a day of history, and anyone may ask.
+	if sys, getErr := store.Get(clientID); getErr != nil || sys == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if target != "" {
+		cfg, cfgErr := store.GetTCPingConfig()
+		known := false
+		if cfgErr == nil && cfg != nil {
+			for _, t := range cfg.Targets {
+				if t.Address == target {
+					known = true
+					break
+				}
+			}
+		}
+		if !known {
+			http.Error(w, "target is not configured", http.StatusBadRequest)
+			return
+		}
 	}
 
 	var results []TCPingResult
@@ -4341,27 +4558,26 @@ func handleSetNavbarConfig(store *Store, w http.ResponseWriter, r *http.Request)
 	// Check if SharedSecret has changed
 	secretChanged := currentConfig != nil && currentConfig.SharedSecret != "" && config.SharedSecret != "" && currentConfig.SharedSecret != config.SharedSecret
 
-	// Save the new navbar config
-	if err := store.SaveNavbarConfig(&config); err != nil {
-		http.Error(w, fmt.Sprintf("failed to save navbar config: %v", err), http.StatusInternalServerError)
+	// Save the new navbar config; a changed shared secret goes to every
+	// system in the same transaction (see SaveNavbarConfigAndSecret).
+	applySecret := ""
+	if secretChanged {
+		applySecret = config.SharedSecret
+	}
+	changed, err := store.SaveNavbarConfigAndSecret(&config, applySecret)
+	if err != nil {
+		log.Printf("⚠️  failed to save navbar config: %v", err)
+		http.Error(w, "failed to save navbar config", http.StatusInternalServerError)
 		return
 	}
-
-	// If SharedSecret changed, update all existing systems to use the new shared secret
 	if secretChanged {
-		systems, err := store.List()
-		if err != nil {
-			log.Printf("⚠️ Warning: Failed to list systems when updating shared secret: %v", err)
-		} else {
-			for _, system := range systems {
-				// Update each system's secret to the new shared secret
-				system.Secret = config.SharedSecret
-				if err := store.Upsert(system); err != nil {
-					log.Printf("⚠️ Warning: Failed to update secret for system %s: %v", system.ID, err)
-				}
+		// The pull loop authenticates with the registry's cached secret.
+		if globalClientRegistry != nil {
+			for _, id := range changed {
+				globalClientRegistry.UpdateSecret(id, config.SharedSecret)
 			}
-			log.Printf("✅ Updated shared secret and applied to %d systems", len(systems))
 		}
+		log.Printf("✅ Updated shared secret and applied to %d systems", len(changed))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"message": "navbar config saved"})
@@ -4552,8 +4768,12 @@ func handleSetTCPingConfig(store *Store, broker *SSEBroker, registry *ClientRegi
 	}
 
 	// Validate config
-	if config.IntervalSecs < 1 {
-		http.Error(w, "interval_secs must be at least 1", http.StatusBadRequest)
+	if config.IntervalSecs < minTCPingIntervalSecs || config.IntervalSecs > maxTCPingIntervalSecs {
+		http.Error(w, fmt.Sprintf("interval_secs must be between %d and %d", minTCPingIntervalSecs, maxTCPingIntervalSecs), http.StatusBadRequest)
+		return
+	}
+	if len(config.Targets) > maxTCPingTargets {
+		http.Error(w, fmt.Sprintf("at most %d targets", maxTCPingTargets), http.StatusBadRequest)
 		return
 	}
 	// Allow empty targets list (default state)
@@ -4847,8 +5067,10 @@ func startTCPingPolling(ctx context.Context, registry *ClientRegistry, store *St
 			}
 
 			// Push-mode clients run TCPing locally and include results in their push payload.
-			// The server must NOT send TCPing requests to these clients.
-			if client.PushMode {
+			// The server must NOT send TCPing requests to these clients. Nor to
+			// one that has just registered: a pull carries its secret over
+			// plain HTTP (see pollWaits).
+			if client.PushMode || pollWaits(client, time.Now()) {
 				continue
 			}
 
@@ -5024,6 +5246,14 @@ func startTCPingPolling(ctx context.Context, registry *ClientRegistry, store *St
 						return
 					}
 
+					// A probe the host could not attempt is not a lost packet.
+					if tcpingResp.Skipped && !tcpingResp.Success {
+						return
+					}
+					if tcpingResp.Success && !validLatency(tcpingResp.Latency) {
+						tcpingResp.Success = false // not a measurement: recorded as a failure
+					}
+
 					// Save result directly to database and update SystemMetric (save even if failed)
 					var latency *float64
 					if tcpingResp.Success {
@@ -5187,7 +5417,7 @@ func handleAuthStatus(store *Store, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"set": set})
+	writeJSON(w, http.StatusOK, map[string]bool{"set": set, "locked": !set && store.SetupLocked()})
 }
 
 // handleAuthSetup sets the admin password (first time only)
@@ -5208,10 +5438,20 @@ func handleAuthSetup(store *Store, w http.ResponseWriter, r *http.Request) {
 	// even the upper bound of a legitimate 128-char password.
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 	var payload struct {
-		Password string `json:"password"`
+		Password  string `json:"password"`
+		SetupCode string `json:"setup_code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	// A database made empty after damage: only with the one-time code the
+	// server logged at start (and wrote beside the database). The address a
+	// request comes from proves nothing here: behind the image's nginx, or
+	// any reverse proxy on the same machine, every visitor is 127.0.0.1.
+	if store.SetupLocked() && !store.SetupCodeMatches(payload.SetupCode) {
+		logThrottled("setup:locked", "🔒 A first-run setup without the right setup code was refused (the database was replaced after damage; the code is in this log at start and in %s beside the database)", setupCodeFile)
+		http.Error(w, "setup is locked: the database was replaced after it was found damaged; send setup_code, the one-time code in the server's log (and in setup-code.txt beside the database)", http.StatusForbidden)
 		return
 	}
 
@@ -5226,12 +5466,42 @@ func handleAuthSetup(store *Store, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := store.SetPassword(payload.Password); err != nil {
+	// The "already set" check above is only a fast path: the write itself is
+	// conditional inside one transaction, so two first-run calls at once
+	// cannot both report success with the last writer winning.
+	created, err := store.SetPasswordIfUnset(payload.Password)
+	if err != nil {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
+	if !created {
+		http.Error(w, "password already set", http.StatusBadRequest)
+		return
+	}
+	if err := store.ClearSetupLock(); err != nil {
+		log.Printf("⚠️  could not clear the setup lock: %v", err)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
+}
+
+var (
+	logThrottleMu   sync.Mutex
+	logThrottleLast = map[string]time.Time{}
+)
+
+// logThrottled logs at most once a minute per key: requests anyone can send
+// must not be able to fill the log.
+func logThrottled(key, format string, args ...interface{}) {
+	logThrottleMu.Lock()
+	now := time.Now()
+	if last, ok := logThrottleLast[key]; ok && now.Sub(last) < time.Minute {
+		logThrottleMu.Unlock()
+		return
+	}
+	logThrottleLast[key] = now
+	logThrottleMu.Unlock()
+	log.Printf(format, args...)
 }
 
 var (
@@ -5311,7 +5581,10 @@ func forwardedClientIP(header string) string {
 		}
 		ip := net.ParseIP(part)
 		if ip == nil {
-			continue
+			// An entry we cannot parse (host:port, garbage) is not one of
+			// ours: stop here rather than fall through to entries further
+			// left, which a client may have supplied.
+			return ""
 		}
 		if isTrustedProxyIP(ip) {
 			continue // hop added by another trusted proxy in the chain
@@ -5340,29 +5613,138 @@ func getClientIP(r *http.Request) string {
 }
 
 // handleAuthLogin authenticates and returns a token
-func handleAuthLogin(store *Store, w http.ResponseWriter, r *http.Request) {
-	// SECURITY: Rate limiting to prevent brute force attacks
-	clientIP := getClientIP(r)
-	loginAttemptsMu.Lock()
-	attempt, exists := loginAttempts[clientIP]
-	if !exists {
-		attempt = &loginAttempt{count: 0, lastAttempt: time.Now()}
-		loginAttempts[clientIP] = attempt
-	}
+// Login limit: an address (an IPv6 /64 counts as one, see rateLimitKey) may
+// try loginMaxAttempts passwords; when they have all failed it is locked for
+// loginLockout. A quiet loginLockout clears the count.
+const (
+	loginMaxAttempts = 5
+	loginLockout     = 15 * time.Minute
+	// An IPv6 /48 holds 65,536 /64s, each its own address above: 5 guesses
+	// each made a /48 worth 327,680 bcrypt checks per 15 minutes, more CPU
+	// than the server has. The /48 as a whole may fail loginMaxAttempts48
+	// times as well.
+	loginMaxAttempts48 = 20
+	// Password checks run at most this many at a time; a login that finds
+	// them all busy is told to retry instead of queueing, so a flood of
+	// guesses from anywhere cannot take the whole CPU.
+	loginConcurrentChecks = 2
+)
 
-	// Check if IP is locked due to too many failed attempts
-	if time.Now().Before(attempt.lockedUntil) {
-		until := attempt.lockedUntil
-		loginAttemptsMu.Unlock()
+var loginSlots = make(chan struct{}, loginConcurrentChecks)
+
+// loginVerify checks a password; tests replace it to watch the limiter.
+var loginVerify = func(store *Store, password string) (bool, error) {
+	return store.VerifyPassword(password)
+}
+
+// loginLockedUntil is when the address's lock ends, zero when it is not locked.
+func loginLockedUntil(key string) time.Time {
+	loginAttemptsMu.Lock()
+	defer loginAttemptsMu.Unlock()
+	if attempt := loginAttempts[key]; attempt != nil && time.Now().Before(attempt.lockedUntil) {
+		return attempt.lockedUntil
+	}
+	return time.Time{}
+}
+
+// reserveLoginAttempt counts an attempt before its password is checked, so
+// guesses sent at the same moment each take one of the address's attempts:
+// counting only after the slow bcrypt check let a burst of concurrent
+// requests all pass the limit together. It reports false when the address
+// is locked or has no attempt left (the others still being checked), with
+// when it can try again.
+func reserveLoginAttempt(key string, max int) (bool, time.Time) {
+	loginAttemptsMu.Lock()
+	defer loginAttemptsMu.Unlock()
+	now := time.Now()
+	attempt := loginAttempts[key]
+	if attempt == nil {
+		attempt = &loginAttempt{lastAttempt: now}
+		loginAttempts[key] = attempt
+	}
+	if now.Before(attempt.lockedUntil) {
+		return false, attempt.lockedUntil
+	}
+	if now.Sub(attempt.lastAttempt) > loginLockout {
+		attempt.count = 0
+	}
+	if attempt.count >= max {
+		return false, now.Add(loginLockout)
+	}
+	attempt.count++
+	attempt.lastAttempt = now
+	return true, time.Time{}
+}
+
+// finishLoginAttempt settles a reserved attempt: a right password clears the
+// address, a wrong one keeps its count and locks the address once none is
+// left (returning when the lock ends).
+func finishLoginAttempt(key string, valid bool, max int) time.Time {
+	loginAttemptsMu.Lock()
+	defer loginAttemptsMu.Unlock()
+	attempt := loginAttempts[key]
+	if attempt == nil {
+		return time.Time{}
+	}
+	if valid {
+		attempt.count = 0
+		attempt.lockedUntil = time.Time{}
+		return time.Time{}
+	}
+	if attempt.count >= max {
+		attempt.lockedUntil = time.Now().Add(loginLockout)
+		return attempt.lockedUntil
+	}
+	return time.Time{}
+}
+
+// releaseLoginAttempt gives a reserved attempt back when the password could
+// not be checked at all (a storage error or a busy server is not a guess).
+func releaseLoginAttempt(key string) {
+	loginAttemptsMu.Lock()
+	defer loginAttemptsMu.Unlock()
+	if attempt := loginAttempts[key]; attempt != nil && attempt.count > 0 {
+		attempt.count--
+	}
+}
+
+// rateLimitKey is the login limit's key for an address: an IPv6 address
+// counts by its /64 (one customer's network: a host can pick any address in
+// it), an IPv4 address alone.
+func rateLimitKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// rateLimitKey48 is the /48 an IPv6 address belongs to, "" for IPv4.
+func rateLimitKey48(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ""
+	}
+	return parsed.Mask(net.CIDRMask(48, 128)).String() + "/48"
+}
+
+// handleAuthLogin authenticates and returns a token
+func handleAuthLogin(store *Store, w http.ResponseWriter, r *http.Request) {
+	// SECURITY: Rate limiting to prevent brute force attacks. A locked
+	// address is answered before its body is read.
+	clientIP := getClientIP(r)
+	limitKey := rateLimitKey(clientIP)
+	wideKey := rateLimitKey48(clientIP) // "" for IPv4
+	if until := loginLockedUntil(limitKey); !until.IsZero() {
 		writeLoginLocked(w, until)
 		return
 	}
-
-	// Reset count if last attempt was more than 15 minutes ago
-	if time.Since(attempt.lastAttempt) > 15*time.Minute {
-		attempt.count = 0
+	if wideKey != "" {
+		if until := loginLockedUntil(wideKey); !until.IsZero() {
+			writeLoginLocked(w, until)
+			return
+		}
 	}
-	loginAttemptsMu.Unlock()
 
 	defer r.Body.Close()
 	// Cap body before decoding: prevents an attacker from forcing the server
@@ -5388,33 +5770,54 @@ func handleAuthLogin(store *Store, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	valid, err := store.VerifyPassword(payload.Password)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+	if ok, until := reserveLoginAttempt(limitKey, loginMaxAttempts); !ok {
+		writeLoginLocked(w, until)
 		return
 	}
-
-	// Update attempt tracking
-	loginAttemptsMu.Lock()
-	attempt.lastAttempt = time.Now()
-	if !valid {
-		attempt.count++
-		// Lock IP after 5 failed attempts for 15 minutes
-		if attempt.count >= 5 {
-			attempt.lockedUntil = time.Now().Add(15 * time.Minute)
-			until := attempt.lockedUntil
-			loginAttemptsMu.Unlock()
+	if wideKey != "" {
+		if ok, until := reserveLoginAttempt(wideKey, loginMaxAttempts48); !ok {
+			releaseLoginAttempt(limitKey)
 			writeLoginLocked(w, until)
 			return
 		}
-		loginAttemptsMu.Unlock()
+	}
+	release := func() {
+		releaseLoginAttempt(limitKey)
+		if wideKey != "" {
+			releaseLoginAttempt(wideKey)
+		}
+	}
+	select {
+	case loginSlots <- struct{}{}:
+	default:
+		release() // not a guess: it was never checked
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusTooManyRequests, map[string]interface{}{"error": "busy", "retry_after": 1})
+		return
+	}
+	valid, err := loginVerify(store, payload.Password)
+	<-loginSlots
+	if err != nil {
+		release()
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	locked := finishLoginAttempt(limitKey, valid, loginMaxAttempts)
+	if wideKey != "" {
+		if until := finishLoginAttempt(wideKey, valid, loginMaxAttempts48); until.After(locked) {
+			locked = until
+		}
+	}
+	if !valid {
+		// The attempt that used the last try says so at once: the client
+		// knows its passwords were wrong, and from now on none is checked.
+		if !locked.IsZero() {
+			writeLoginLocked(w, locked)
+			return
+		}
 		http.Error(w, "invalid password", http.StatusUnauthorized)
 		return
 	}
-	// Reset count on successful login
-	attempt.count = 0
-	attempt.lockedUntil = time.Time{}
-	loginAttemptsMu.Unlock()
 
 	// Generate token
 	token, err := GenerateAuthToken()
@@ -5498,6 +5901,49 @@ func handleAuthVerify(store *Store, w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAuthChangePassword changes the admin password (requires authentication)
+// readDeadlineMiddleware bounds how long a request body may take to arrive.
+// The server's ReadTimeout is deliberately unset because /api/events is a
+// long-lived GET, so a client that sends valid headers and then dribbles a
+// POST body one byte a minute would otherwise hold its goroutine forever;
+// MaxBytesReader caps size, not rate. Only body-carrying methods get the
+// deadline: for a GET the response may legitimately take longer (backups).
+func readDeadlineMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(30 * time.Second))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// backupStallTimeout is how long a backup download may make no progress.
+var backupStallTimeout = time.Minute
+
+// stallLimitedWriter re-arms the response's write deadline before every
+// write (see the backup handler).
+type stallLimitedWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (s stallLimitedWriter) Write(b []byte) (int, error) {
+	_ = s.rc.SetWriteDeadline(time.Now().Add(backupStallTimeout))
+	return s.w.Write(b)
+}
+
+// handleAuthLogout ends the session it is called with: its token stops
+// working at once. Signing out used to only make the page forget the token,
+// which stayed valid for the rest of its 24 hours.
+func handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		authTokensMu.Lock()
+		delete(authTokens, strings.TrimPrefix(h, "Bearer "))
+		authTokensMu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
+}
+
 func handleAuthChangePassword(store *Store, w http.ResponseWriter, r *http.Request) {
 	// Require authentication
 	if !isAuthenticated(r) {
@@ -5634,7 +6080,15 @@ func handleAdminBackup(store *Store, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Cache-Control", "no-store")
 
-	n, err := store.Snapshot(w)
+	// The snapshot is one read transaction for the whole download. A
+	// download that stops moving (a paused or dead client) used to hold it
+	// open indefinitely: freed pages could not be reused meanwhile, and a
+	// remap of a growing file had to wait for it. Each write gets its own
+	// deadline, so a slow download takes as long as it needs and a stalled
+	// one ends.
+	rc := http.NewResponseController(w)
+	defer rc.SetWriteDeadline(time.Time{})
+	n, err := store.Snapshot(stallLimitedWriter{w: w, rc: rc})
 	if err != nil {
 		// If streaming has already begun, headers are committed and we
 		// can't switch to a JSON error; log it so operators notice the

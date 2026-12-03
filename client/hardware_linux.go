@@ -30,17 +30,24 @@ import (
 func collectHardware() *HardwareInfo {
 	now := time.Now()
 	hw := &HardwareInfo{CollectedAt: now.UTC()}
+	// A container (an LXC guest on Proxmox, Docker) sees its host's sysfs and
+	// much of its /proc: the host's disks, arrays, pools, sensors, GPUs, board
+	// and memory modules are not the guest's, yet every container on a host
+	// listed them as its own (and raised the host's alerts again).
+	guest := inLinuxContainer()
 	hw.CPU = collectCPUHardware()
-	hw.Memory = collectMemoryHardware()
+	hw.Memory = collectMemoryHardware(guest)
 	hw.Load = collectLoad()
-	hw.Disks = collectDisks(now)
-	hw.Filesystems = collectFilesystems()
-	hw.RAID = parseMdstat(readFile("/proc/mdstat"))
-	hw.ZFS = collectZFS()
-	hw.Sensors = append(collectSensors(), collectIPMI(now)...)
+	hw.Filesystems = collectFilesystems(guest)
 	hw.Network = collectNetInterfaces(now)
-	hw.GPUs = collectGPUs()
-	hw.System = collectSystemHardware()
+	hw.System = collectSystemHardware(guest)
+	if !guest {
+		hw.Disks = collectDisks(now)
+		hw.RAID = parseMdstat(readFile("/proc/mdstat"))
+		hw.ZFS = collectZFS()
+		hw.Sensors = append(collectSensors(), collectIPMI(now)...)
+		hw.GPUs = collectGPUs()
+	}
 	hwPrevSample = now
 	return hw
 }
@@ -117,7 +124,9 @@ func collectCPUHardware() *CPUHardware {
 	return cpu
 }
 
-func collectMemoryHardware() *MemoryHardware {
+// collectMemoryHardware reads the memory's size, its ECC counters and its
+// modules; a guest (container) only its size, the rest being its host's.
+func collectMemoryHardware(guest bool) *MemoryHardware {
 	m := &MemoryHardware{ECCCorrectable: -1, ECCUncorrectable: -1}
 	for _, line := range strings.Split(readFile("/proc/meminfo"), "\n") {
 		if strings.HasPrefix(line, "MemTotal:") {
@@ -128,6 +137,9 @@ func collectMemoryHardware() *MemoryHardware {
 				}
 			}
 		}
+	}
+	if guest {
+		return m
 	}
 	// EDAC exposes one directory per memory controller; sum their counters.
 	if mcs, _ := filepath.Glob("/sys/devices/system/edac/mc/mc[0-9]*"); len(mcs) > 0 {
@@ -239,7 +251,7 @@ func collectDisks(now time.Time) []DiskHardware {
 			continue
 		}
 		name := dev.Name
-		if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "zram") || strings.HasPrefix(name, "sr") {
+		if notThisMachinesDisk(name) {
 			continue
 		}
 		d := DiskHardware{Device: name, Model: derefStr(dev.Model), Serial: derefStr(dev.Serial), SizeBytes: lsblkSize(dev.Size)}
@@ -279,6 +291,22 @@ func collectDisks(now time.Time) []DiskHardware {
 	return disks
 }
 
+// virtualBlockPrefixes name block devices lsblk lists as disks that are not
+// one of this machine's: loop images, RAM disks, optical drives, a ZFS pool's
+// zvols (on a Proxmox host, each VM's disk: a host with twenty VMs listed
+// twenty more "disks", none with S.M.A.R.T.), Ceph RBD and NBD mappings, and
+// DRBD's replicas of disks listed already.
+var virtualBlockPrefixes = []string{"loop", "ram", "zram", "sr", "zd", "rbd", "nbd", "drbd"}
+
+func notThisMachinesDisk(name string) bool {
+	for _, p := range virtualBlockPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseDiskstats(text string) map[string]diskSample {
 	out := map[string]diskSample{}
 	for _, line := range strings.Split(text, "\n") {
@@ -299,16 +327,23 @@ var realFSTypes = map[string]bool{
 	"f2fs": true, "jfs": true, "reiserfs": true, "vfat": true, "exfat": true, "ntfs": true, "fuseblk": true,
 }
 
-func collectFilesystems() []FilesystemInfo {
+// procMountsPath is where the mounts are read (tests point it at a fixture).
+var procMountsPath = "/proc/mounts"
+
+// collectFilesystems lists the mounted filesystems. A host leaves out its
+// guests' volumes; a guest keeps them, as they are its own: a Proxmox
+// container on ZFS storage has its root on rpool/data/subvol-101-disk-0, and
+// skipping that left it with no filesystem at all (and no alert when full).
+func collectFilesystems(guest bool) []FilesystemInfo {
 	var out []FilesystemInfo
 	seenDevice := map[string]bool{}
-	for _, line := range strings.Split(readFile("/proc/mounts"), "\n") {
+	for _, line := range strings.Split(readFile(procMountsPath), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 3 || !realFSTypes[f[2]] {
 			continue
 		}
 		device, mount, fstype := f[0], f[1], f[2]
-		if strings.HasPrefix(mount, "/snap/") || strings.HasPrefix(mount, "/var/lib/docker/") {
+		if strings.HasPrefix(mount, "/snap/") || strings.HasPrefix(mount, "/var/lib/docker/") || (!guest && guestVolume(device, mount)) {
 			continue
 		}
 		// A device mounted several times (bind mounts) is reported once; ZFS
@@ -335,6 +370,17 @@ func collectFilesystems() []FilesystemInfo {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Mount < out[j].Mount })
 	return out
+}
+
+// guestVolumeRe matches a Proxmox guest's ZFS volume: a container's subvolume
+// (rpool/data/subvol-101-disk-0) or a template's (basevol-…).
+var guestVolumeRe = regexp.MustCompile(`/(?:subvol|basevol)-\d+-disk-\d+$`)
+
+// guestVolume reports a filesystem that holds a guest's storage, not this
+// host's: Proxmox mounts each container's ZFS subvolume on the host, and
+// LXC's container roots sit under /var/lib/lxc.
+func guestVolume(device, mount string) bool {
+	return guestVolumeRe.MatchString(device) || strings.HasPrefix(mount, "/var/lib/lxc/")
 }
 
 // ---------------------------------------------------------------- RAID / ZFS
@@ -383,7 +429,16 @@ func parseMdstat(text string) []RAIDArray {
 	return out
 }
 
+// collectZFS reads `zpool status` (errors, layout, disks, resilver); where
+// that cannot be read, `zpool list` for names and health as before.
 func collectZFS() []ZFSPool {
+	for _, args := range [][]string{{"status", "-p"}, {"status"}} {
+		if out, ok := runCmd("zpool", args...); ok {
+			if pools := parseZpoolStatus(string(out)); len(pools) > 0 {
+				return pools
+			}
+		}
+	}
 	out, ok := runCmd("zpool", "list", "-H", "-o", "name,health")
 	if !ok {
 		return nil
@@ -781,11 +836,18 @@ func parseIPMISDR(text string) []Sensor {
 	return out
 }
 
-func collectSystemHardware() *SystemHardware {
-	s := &SystemHardware{Kernel: readFile("/proc/sys/kernel/osrelease"), DisplayAdapters: collectDisplayAdapters()}
+// collectSystemHardware reads the kernel, a pending reboot and the machine's
+// identity (DMI or device tree) and display adapters; a guest (container) the
+// first two only, the rest being its host's.
+func collectSystemHardware(guest bool) *SystemHardware {
+	s := &SystemHardware{Kernel: readFile("/proc/sys/kernel/osrelease")}
 	if _, err := os.Stat("/var/run/reboot-required"); err == nil {
 		s.RebootRequired = true
 	}
+	if guest {
+		return s
+	}
+	s.DisplayAdapters = collectDisplayAdapters()
 	s.Vendor = dmiID("sys_vendor")
 	s.Product = dmiID("product_name")
 	if s.Vendor == "" && s.Product == "" {

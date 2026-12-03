@@ -73,6 +73,9 @@ func TestSaveClientPushBatchIgnoresResentMeasurements(t *testing.T) {
 	lat := 12.5
 	batch := []TCPingResult{{ClientID: "agent", Target: "1.1.1.1:443", Latency: &lat, Timestamp: measured, ExactTimestamp: true}}
 	metric := SystemMetric{ID: "agent", Name: "agent"}
+	if err := store.Upsert(metric); err != nil { // agents write for systems the admin added
+		t.Fatal(err)
+	}
 
 	// First push commits; the agent times out waiting and re-sends the same
 	// measurement on its next push.
@@ -464,6 +467,9 @@ func TestDeleteTCPingKeysChunksLargeSets(t *testing.T) {
 	var batch []TCPingResult
 	for i := 0; i < 2*tcpingDeleteChunk+7; i++ {
 		batch = append(batch, TCPingResult{ClientID: "big", Target: "t:1", Latency: &lat, Timestamp: now.Add(-time.Duration(i) * time.Second), ExactTimestamp: true})
+	}
+	if err := store.Upsert(SystemMetric{ID: "big", Name: "big"}); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.SaveClientPushBatch(SystemMetric{ID: "big", Name: "big"}, batch); err != nil {
 		t.Fatalf("SaveClientPushBatch: %v", err)

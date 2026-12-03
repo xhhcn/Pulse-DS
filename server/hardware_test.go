@@ -90,6 +90,33 @@ func TestEvaluateHealthVerdicts(t *testing.T) {
 	}
 }
 
+// ZFS pools from agents that read `zpool status`: a degraded pool names its
+// disks online and its resilver; a resilver on a healthy pool is a warning.
+func TestEvaluateHealthZFSResilver(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now, ZFS: []ZFSPool{
+		{Name: "tank", State: "DEGRADED", Layout: "raidz2 ×2", DevicesTotal: 9, DevicesOnline: 8, RebuildPct: f64(13.16), Errors: 107},
+		{Name: "rpool", State: "ONLINE", Layout: "mirror", DevicesTotal: 2, DevicesOnline: 2, RebuildPct: f64(40)},
+		{Name: "backup", State: "ONLINE", Layout: "stripe", DevicesTotal: 1, DevicesOnline: 1},
+	}}
+	r := evaluateHealth(hw, now)
+	if r.Level != HealthCritical || r.Critical != 1 {
+		t.Fatalf("one degraded pool: %s %v", r.Level, r.Issues)
+	}
+	joined, joinedEN := strings.Join(r.Issues, "\n"), strings.Join(r.IssuesEN, "\n")
+	for _, want := range []string{"ZFS 池 tank 降级 8/9，重建 13.2%", "ZFS 池 tank 累计错误 107", "ZFS 池 rpool 正在重建 40.0%"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q:\n%s", want, joined)
+		}
+	}
+	if !strings.Contains(joinedEN, "ZFS pool tank degraded 8/9, resilvering 13.2%") || !strings.Contains(joinedEN, "ZFS pool rpool resilvering 40.0%") {
+		t.Fatalf("english: %v", r.IssuesEN)
+	}
+	if strings.Contains(joined, "backup") {
+		t.Fatalf("a healthy pool says nothing: %v", r.Issues)
+	}
+}
+
 func TestMaskHardwareForPublicStripsSerialsWithoutTouchingOriginal(t *testing.T) {
 	hw := &HardwareInfo{Disks: []DiskHardware{{Device: "sda", Serial: "S3Z9NB0K123456"}}, System: &SystemHardware{Product: "Super Server", Serial: "S1234567890"}}
 	masked := maskHardwareForPublic(hw)

@@ -13,7 +13,7 @@
     The agent display name (optional, defaults to AgentId)
 
 .PARAMETER ServerBase
-    The server base URL (e.g., http://your-server:8080)
+    The server base URL (e.g., http://your-server:8018)
 
 .PARAMETER ClientPort
     The client port (default: 9090)
@@ -22,7 +22,7 @@
     Secret for authentication (optional, if server requires it)
 
 .EXAMPLE
-    .\install.ps1 -AgentId "my-server-1" -ServerBase "http://monitor.example.com:8080"
+    .\install.ps1 -AgentId "my-server-1" -ServerBase "http://monitor.example.com:8018"
 
 .EXAMPLE
     # One-liner installation (run in PowerShell as Administrator):
@@ -76,6 +76,16 @@ function Test-ConfigValues {
     Assert-NoNewline "Secret" $script:Secret
 }
 
+# Limit a file to SYSTEM and Administrators (well-known SIDs, so this works on
+# any display language), dropping the inherited entries that let Users read it.
+function Protect-SecretFile($Path) {
+    icacls $Path /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "Could not restrict access to $Path (icacls exit code $LASTEXITCODE)"
+        exit 1
+    }
+}
+
 function Escape-BatchValue($Value) {
     if ($null -eq $Value) {
         return ""
@@ -111,7 +121,7 @@ function Get-RequiredValues {
     }
     
     if ([string]::IsNullOrEmpty($script:ServerBase)) {
-        $script:ServerBase = Read-Host "Enter Server URL (e.g., http://your-server:8080)"
+        $script:ServerBase = Read-Host "Enter Server URL (e.g., http://your-server:8018)"
         if ([string]::IsNullOrEmpty($script:ServerBase)) {
             Write-Err "Server URL is required"
             exit 1
@@ -235,7 +245,16 @@ goto restart
 "@
     
     $scriptPath = "$InstallDir\start-pulse.bat"
+    # The script holds SECRET, and under Program Files it would inherit read
+    # access for every local user. Create it empty, keep only SYSTEM (which
+    # runs the task) and Administrators on it, and only then write it; the
+    # second pass covers a write that replaced the file instead of truncating.
+    if (-not (Test-Path $scriptPath)) {
+        New-Item -ItemType File -Path $scriptPath -Force | Out-Null
+    }
+    Protect-SecretFile $scriptPath
     Set-Content -Path $scriptPath -Value $scriptContent -Encoding ASCII
+    Protect-SecretFile $scriptPath
     Write-Success "Created startup script with auto-restart: $scriptPath"
 }
 

@@ -28,6 +28,13 @@ func gunzipAll(t *testing.T, b []byte) []byte {
 
 func TestTCPingHistoryIsGzippedWhenAccepted(t *testing.T) {
 	store := newTestStore(t)
+	// History is answered for systems and targets that exist only.
+	if err := store.Upsert(SystemMetric{ID: "a", Name: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveTCPingConfig(&TCPingConfig{Targets: []TCPingTargetEntry{{Name: "cf", Address: "1.1.1.1:53"}, {Name: "gh", Address: "github.com:443"}}, IntervalSecs: 60}); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC()
 	for i := 0; i < 300; i++ {
 		lat := float64(10 + i%7)

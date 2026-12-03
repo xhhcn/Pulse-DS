@@ -16,33 +16,42 @@ function validateRedirect(raw: string | null): string {
   }
 }
 
-async function passwordIsSet(): Promise<boolean> {
+/**
+ * Whether an admin password exists, and whether the first-run setup is
+ * locked (the server replaced a damaged database: setting a password then
+ * takes the one-time code from its log). Unknown counts as set.
+ */
+async function authStatus(): Promise<{ set: boolean; locked: boolean }> {
   try {
     const res = await fetch(apiBase() + '/api/auth/status', { cache: 'no-store' });
-    if (res.ok) return !!(await res.json()).set;
+    if (res.ok) {
+      const d = await res.json();
+      return { set: !!d.set, locked: !d.set && d.locked === true };
+    }
   } catch {}
-  return true;
+  return { set: true, locked: false };
 }
 
 type Result = { ok: true } | { ok: false; error: string };
 
-function post(path: string, password: string): Promise<Response> {
+function post(path: string, body: Record<string, string>): Promise<Response> {
   return fetch(apiBase() + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(body),
   });
 }
 
-async function setup(password: string): Promise<Result> {
+async function setup(password: string, setupCode: string): Promise<Result> {
   let res: Response;
   try {
-    res = await post('/api/auth/setup', password);
+    res = await post('/api/auth/setup', setupCode ? { password, setup_code: setupCode } : { password });
   } catch {
     return { ok: false, error: t('common.networkError') };
   }
   if (res.ok) return { ok: true };
   if (res.status >= 500) return { ok: false, error: t('common.serverError', { status: res.status }) };
+  if (res.status === 403) return { ok: false, error: t('login.badCode') };
   const text = await res.text().catch(() => '');
   if (/already set/i.test(text)) return { ok: false, error: t('login.alreadySet') };
   if (/too long/i.test(text)) return { ok: false, error: t('login.tooLong') };
@@ -57,12 +66,15 @@ async function setup(password: string): Promise<Result> {
 async function login(password: string): Promise<Result> {
   let res: Response;
   try {
-    res = await post('/api/auth/login', password);
+    res = await post('/api/auth/login', { password });
   } catch {
     return { ok: false, error: t('common.networkError') };
   }
   if (res.status === 429) {
     const body = await res.json().catch(() => null);
+    // The server's password checks were all busy (many logins at once): not
+    // a lockout, and nothing was counted.
+    if (body?.error === 'busy') return { ok: false, error: t('login.busy') };
     const secs = Number(body?.retry_after) || Number(res.headers.get('Retry-After')) || 15 * 60;
     return { ok: false, error: t('login.locked', { n: Math.max(1, Math.ceil(secs / 60)) }) };
   }
@@ -109,6 +121,8 @@ async function boot(): Promise<void> {
   const confirmWrap = document.getElementById('confirm-wrap') as HTMLElement;
   const confirm = document.getElementById('confirm') as HTMLInputElement;
   const submit = document.getElementById('login-submit') as HTMLButtonElement;
+  const codeWrap = document.getElementById('code-wrap') as HTMLElement;
+  const code = document.getElementById('setup-code') as HTMLInputElement;
   const title = document.getElementById('login-title') as HTMLElement;
   const subtitle = document.getElementById('login-subtitle') as HTMLElement;
 
@@ -124,18 +138,25 @@ async function boot(): Promise<void> {
     pw.focus();
   });
 
-  const isSet = await passwordIsSet();
+  const { set: isSet, locked } = await authStatus();
   if (!isSet) {
     title.setAttribute('data-i18n', 'login.setupTitle');
-    subtitle.setAttribute('data-i18n', 'login.setupSubtitle');
+    subtitle.setAttribute('data-i18n', locked ? 'login.setupLockedSubtitle' : 'login.setupSubtitle');
     submit.setAttribute('data-i18n', 'login.setupSubmit');
     confirmWrap.hidden = false;
     confirm.required = true;
     pw.autocomplete = 'new-password';
+    if (locked) {
+      codeWrap.hidden = false;
+      code.required = true;
+    }
     applyI18n(document);
-    // A first setup adds the confirm field: centre the taller card, unless
-    // a slow answer let typing start already.
-    if (!pw.value) holdCard();
+    // A first setup adds the confirm field (and the code): centre the taller
+    // card, unless a slow answer let typing start already.
+    if (!pw.value) {
+      holdCard();
+      if (locked) code.focus();
+    }
   }
 
   let inFlight = false;
@@ -144,6 +165,11 @@ async function boot(): Promise<void> {
     if (inFlight) return;
     showError('');
     const password = pw.value.trim();
+    // The fields in the order they stand: the setup code comes first.
+    if (!isSet && locked && !code.value.trim()) {
+      code.focus();
+      return showError(t('login.codeMissing'));
+    }
     if (password.length < 6) return showError(t('login.tooShort'));
     if (!isSet && new TextEncoder().encode(password).length > 128) return showError(t('login.tooLong'));
     inFlight = true;
@@ -152,7 +178,7 @@ async function boot(): Promise<void> {
       const redirect = validateRedirect(new URLSearchParams(window.location.search).get('redirect'));
       if (!isSet) {
         if (password !== confirm.value.trim()) return showError(t('login.mismatch'));
-        const r = await setup(password);
+        const r = await setup(password, locked ? code.value.trim() : '');
         if (!r.ok) return showError(r.error);
         const l = await login(password);
         if (l.ok) window.location.href = redirect;

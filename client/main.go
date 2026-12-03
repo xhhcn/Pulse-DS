@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -95,20 +98,46 @@ var (
 	locationCache string
 	locationOnce  sync.Once
 
-	// Cache for IP addresses (changes rarely, refresh every 60 seconds)
+	// Cache for the public addresses. They rarely change, and a refresh asks
+	// up to seven HTTPS echo services (about 36 KB on the wire: every 60 s
+	// that was 1.6 GB a month per agent, and the services began to answer
+	// 429), so it runs every 10 minutes; after a refresh that found nothing
+	// (the network may not have been up when the agent started) it is
+	// retried after a minute.
 	ipv4Cache    string
 	ipv6Cache    string
 	ipCacheTime  time.Time
 	ipCacheMutex sync.RWMutex
-	ipCacheTTL   = 60 * time.Second // Refresh IP every 60 seconds (IP rarely changes)
+	ipCacheTTL   = 10 * time.Minute
+	ipRetryTTL   = 60 * time.Second
+	// How long a previously detected address is still reported while every
+	// refresh fails (see getIPAddresses): two failed refreshes keep it.
+	ipKeepStaleFor = 30 * time.Minute
+	ipDetectedAt   time.Time
+	// ipRefreshInFlight is true while a background refresh goroutine is running.
+	// Without it every caller that sees a stale cache starts its own refresh,
+	// and each refresh fires a dozen outbound requests that take seconds to
+	// finish — so a single /metrics poll storm (the endpoint is unauthenticated
+	// when SECRET is unset) turns into an outbound request flood. Guarded by
+	// ipCacheMutex.
+	ipRefreshInFlight bool
+	// ipColdStartMu lets only one caller run the blocking first detection.
+	ipColdStartMu sync.Mutex
 
 	// Shared HTTP client for connection reuse (important for cross-continent networks)
 	sharedHTTPClient     *http.Client
 	sharedHTTPClientOnce sync.Once
 
-	// Security warning log throttling
-	lastSecurityWarningTime time.Time
-	securityWarningMutex    sync.Mutex
+	// Per-message log throttling for logOncePerMinute (see there).
+	logThrottleTimes = make(map[string]time.Time)
+	logThrottleMutex sync.Mutex
+
+	// Most recent metric payload collected by the push loop, served to /metrics
+	// callers so that a poll does not rebase the CPU/network delta samplers.
+	// See handleMetricsRequest.
+	lastPushedMetrics     metricPayload
+	lastPushedMetricsTime time.Time
+	lastPushedMetricsMu   sync.Mutex
 
 	// Push mode: TCPing targets received from server (refreshed on every push response)
 	pushTCPingTargets     []string
@@ -132,18 +161,42 @@ const maxPendingTCPingResults = 500
 
 // agentVersion is the release this agent was built for. The dashboard shows
 // it on the hardware tab, so it is bumped together with every release tag.
-const agentVersion = "1.0.14"
+const agentVersion = "1.0.15"
+
+// maxResponseBodyBytes caps how much of any HTTP response from the server (or
+// from the public-IP detection services) the agent is willing to read. A
+// malicious or misbehaving peer must not be able to make the agent allocate
+// unbounded memory; every ReadAll/Decode on a response body goes through an
+// io.LimitReader with this cap, including the drain-for-keepalive reads.
+const maxResponseBodyBytes = 1 << 20 // 1 MiB
+
+// Bounds for the TCPing configuration handed to the agent by the server.
+// The server is trusted-ish, but a corrupted or hostile response must not be
+// able to make the agent dial thousands of hosts or spin at a 0-second interval.
+const (
+	maxPushTCPingTargets     = 64
+	minPushTCPingIntervalSec = 1
+	maxPushTCPingIntervalSec = 86400 // 24 h
+)
+
+// tcpingHostRegex validates the host part of a TCPing target. Hostnames, IPv4
+// literals and unbracketed IPv6 literals all fit this set (colons for IPv6,
+// dots, hyphens, alphanumerics); anything else looks like injection.
+var tcpingHostRegex = regexp.MustCompile(`^[a-zA-Z0-9.\-:]+$`)
 
 var (
 
 	// Cache for disk stats (changes slowly; refreshed every 30 s to avoid spawning
-	// external processes — df + awk — on every 3-second push cycle).
-	diskUsageCache     float64
-	diskUsageCacheTime time.Time
-	diskInfoCache      string
-	diskInfoCacheTime  time.Time
-	diskCacheMu        sync.RWMutex
-	diskCacheTTL       = 30 * time.Second
+	// df on every 3-second push cycle). One reading serves both the percentage
+	// and the "used / size" text.
+	diskTotalsCache     diskTotals
+	diskTotalsCacheTime time.Time
+	diskCacheMu         sync.RWMutex
+	diskCacheTTL        = 30 * time.Second
+	// Held while a refresh runs (see readDiskTotals).
+	diskRefreshMu sync.Mutex
+	// diskTotalsReader takes a reading; tests replace it.
+	diskTotalsReader = computeDiskTotals
 )
 
 // applyPushTCPingConfig centralises "update targets / interval and wake the TCPing
@@ -151,8 +204,23 @@ var (
 // fresh config from the server (initial register, periodic register, push response)
 // so they can't drift apart.
 func applyPushTCPingConfig(targets []string, intervalSecs int) {
+	sanitized := sanitizePushTCPingTargets(targets)
+
+	// A non-positive interval means "server did not specify one"; keep whatever
+	// the loop is already using. Anything else is clamped into a sane range so
+	// a corrupted response cannot make the TCPing loop spin (0 s) or stall for
+	// years.
+	if intervalSecs > 0 {
+		if intervalSecs < minPushTCPingIntervalSec {
+			intervalSecs = minPushTCPingIntervalSec
+		}
+		if intervalSecs > maxPushTCPingIntervalSec {
+			intervalSecs = maxPushTCPingIntervalSec
+		}
+	}
+
 	pushTCPingMu.Lock()
-	pushTCPingTargets = targets
+	pushTCPingTargets = sanitized
 	changed := false
 	if intervalSecs > 0 && intervalSecs != pushTCPingIntervalSec {
 		pushTCPingIntervalSec = intervalSecs
@@ -165,6 +233,50 @@ func applyPushTCPingConfig(targets []string, intervalSecs int) {
 		default:
 		}
 	}
+}
+
+// sanitizePushTCPingTargets filters a target list received from the server
+// through the same rules /tcping enforces: invalid or over-long targets are
+// dropped, duplicates collapsed, and the list capped at maxPushTCPingTargets so
+// one bad config cannot turn the agent into a port scanner.
+//
+// Entries are stored as the server sent them (whitespace-trimmed) rather than
+// in normalised form, so the Target echoed back in ClientTCPingResult still
+// matches the server's own configuration string. De-duplication uses the
+// normalised form, which is also what validation is performed on.
+func sanitizePushTCPingTargets(targets []string) []string {
+	if len(targets) == 0 {
+		return nil
+	}
+
+	sanitized := make([]string, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+	truncated := false
+
+	for _, target := range targets {
+		normalized, err := validateTCPingTarget(target)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		if len(sanitized) >= maxPushTCPingTargets {
+			truncated = true
+			break
+		}
+		seen[normalized] = struct{}{}
+		sanitized = append(sanitized, strings.TrimSpace(target))
+	}
+
+	if truncated {
+		logOncePerMinute(fmt.Sprintf("⚠️  Server sent more than %d TCPing targets; extra targets ignored.", maxPushTCPingTargets))
+	}
+
+	if len(sanitized) == 0 {
+		return nil
+	}
+	return sanitized
 }
 
 // ── macOS: background CPU sampler ────────────────────────────────────────────
@@ -200,8 +312,8 @@ func startMacOSCPULoop() {
 // sampleMacOSCPU runs "top -l 2 -n 0" which produces two snapshots ~1 s apart.
 // The second "CPU usage" line is the actual delta over that second.
 func sampleMacOSCPU() float64 {
-	out, err := exec.Command("sh", "-c",
-		`top -l 2 -n 0 2>/dev/null | grep "CPU usage" | tail -1`).Output()
+	out, err := runCommandOutput(slowProbeCommandTimeout, "sh", "-c",
+		`top -l 2 -n 0 2>/dev/null | grep "CPU usage" | tail -1`)
 	if err != nil {
 		return 0.0
 	}
@@ -227,7 +339,7 @@ func sampleMacOSCPU() float64 {
 // We read hw.memsize and vm_stat directly instead.
 func macOSMemoryStats() (usedPct float64, usedBytes, totalBytes uint64, err error) {
 	// Total physical RAM
-	out, e := exec.Command("sysctl", "-n", "hw.memsize").Output()
+	out, e := runCommandOutput(probeCommandTimeout, "sysctl", "-n", "hw.memsize")
 	if e != nil {
 		return 0, 0, 0, e
 	}
@@ -237,12 +349,12 @@ func macOSMemoryStats() (usedPct float64, usedBytes, totalBytes uint64, err erro
 
 	// Page size (4096 on Intel, 16384 on Apple Silicon)
 	pageSize := uint64(4096)
-	if out, e = exec.Command("sysctl", "-n", "hw.pagesize").Output(); e == nil {
+	if out, e = runCommandOutput(probeCommandTimeout, "sysctl", "-n", "hw.pagesize"); e == nil {
 		fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &pageSize)
 	}
 
 	// Parse vm_stat for page counts
-	out, e = exec.Command("vm_stat").Output()
+	out, e = runCommandOutput(probeCommandTimeout, "vm_stat")
 	if e != nil {
 		return 0, 0, totalBytes, e
 	}
@@ -278,7 +390,7 @@ func macOSMemoryStats() (usedPct float64, usedBytes, totalBytes uint64, err erro
 // ── macOS: swap via sysctl vm.swapusage ──────────────────────────────────────
 // Output format: "total = 3072.00M  used = 2097.25M  free = 974.75M (encrypted)"
 func macOSSwapStats() (usedBytes, totalBytes uint64) {
-	out, err := exec.Command("sysctl", "-n", "vm.swapusage").Output()
+	out, err := runCommandOutput(probeCommandTimeout, "sysctl", "-n", "vm.swapusage")
 	if err != nil {
 		return 0, 0
 	}
@@ -373,11 +485,19 @@ func appleSiliconNominalGHz(model string) float64 {
 // jittered 3/6/10-second gaps on charts for a cleanly-configured, e.g. 5-second,
 // polling interval. Empty / zero timestamps are treated as "use server time" for
 // backward compatibility with older clients.
+//
+// Skipped marks a probe this host was physically unable to attempt (see
+// classifyDialError) — e.g. an IPv6 target on a machine with no IPv6 route.
+// Such a result is NOT packet loss: the server is expected to record no data
+// point rather than a failure, so a mis-targeted probe stops showing up as a
+// permanent 50 % loss on the dashboard. Omitted from the wire when false, so
+// older servers see exactly the payload they see today.
 type ClientTCPingResult struct {
 	Target     string    `json:"target"`
 	Latency    float64   `json:"latency"` // milliseconds; 0 if failed
 	Success    bool      `json:"success"`
 	MeasuredAt time.Time `json:"measured_at,omitempty"`
+	Skipped    bool      `json:"skipped,omitempty"`
 }
 
 // ClientPushResponse is the server's reply to a push request
@@ -405,6 +525,8 @@ func main() {
 	listenerEnabled := clientPort != "0" && clientPort != ""
 	clientBind := envOr("CLIENT_BIND", "")
 	secret = envOr("SECRET", "")
+	// df, lscpu, sh … need not inherit it
+	os.Unsetenv("SECRET")
 
 	// Record start time for uptime calculation
 	startTime = time.Now()
@@ -529,12 +651,16 @@ func getSharedHTTPClient() *http.Client {
 		// - Connection reuse to avoid repeated TCP handshakes
 		// - DNS resolution timeout to handle slow DNS in China
 		sharedHTTPClient = &http.Client{
-			Timeout: 30 * time.Second, // Increased to 30s for high-latency cross-continent networks
+			Timeout:       30 * time.Second, // Increased to 30s for high-latency cross-continent networks
+			CheckRedirect: refuseRedirectAway,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout:   15 * time.Second,  // Increased to 15s for slow connections (DNS + TCP)
 					KeepAlive: 120 * time.Second, // Longer keep-alive for connection reuse
 				}).DialContext,
+				// A custom DialContext turns Go's HTTP/2 off unless asked for:
+				// see getPushHTTPClient.
+				ForceAttemptHTTP2:     true,
 				MaxIdleConns:          50,                // More idle connections for better reuse
 				MaxIdleConnsPerHost:   20,                // More per-host connections
 				IdleConnTimeout:       180 * time.Second, // Longer idle timeout
@@ -549,22 +675,151 @@ func getSharedHTTPClient() *http.Client {
 	return sharedHTTPClient
 }
 
-// logOncePerMinute logs a message at most once per minute to avoid log spam
+// refuseHTTPSDowngrade is the redirect policy of the agent's HTTP clients: it
+// follows redirects as Go does by default (up to ten) except one that leaves
+// HTTPS for plain HTTP. Requests to the server carry SECRET in the JSON body,
+// which Go sends again on a 307/308, and in the Authorization header, which it
+// keeps on any same-host redirect, so following such a redirect would put the
+// secret on the wire in clear text. For the IP-echo lookups it keeps an HTTPS
+// answer from being swapped for one an on-path attacker can forge.
+func refuseHTTPSDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "https" {
+		for _, prev := range via {
+			if prev.URL.Scheme == "https" {
+				return fmt.Errorf("refusing to follow a redirect from HTTPS to %s://%s", req.URL.Scheme, req.URL.Host)
+			}
+		}
+	}
+	return nil
+}
+
+// refuseRedirectAway is the policy of the clients that talk to the Pulse
+// server: refuseHTTPSDowngrade, and no redirect to another host. Go drops the
+// Authorization header when a redirect leaves the host, but on a 307/308 it
+// sends the body again, and the body of a push or a registration carries
+// SECRET too. A same-host redirect (http → https on the server) still works.
+func refuseRedirectAway(req *http.Request, via []*http.Request) error {
+	if err := refuseHTTPSDowngrade(req, via); err != nil {
+		return err
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		return fmt.Errorf("refusing to follow a redirect from %s to another host (%s)", via[0].URL.Host, req.URL.Host)
+	}
+	return nil
+}
+
+const (
+	// logThrottleInterval is how long a given message stays suppressed after
+	// it has been logged.
+	logThrottleInterval = 1 * time.Minute
+	// logThrottleMaxEntries caps the map. Messages carry server-supplied text
+	// (TCPing target names), so the number of distinct keys is not ours to
+	// bound; at the cap stale entries are pruned, and if that frees nothing
+	// the map starts over.
+	logThrottleMaxEntries = 128
+	// logThrottleRetention is how long an entry is kept when pruning. Anything
+	// older than logThrottleInterval can no longer suppress a message, so this
+	// is deliberately generous.
+	logThrottleRetention = 2 * time.Minute
+)
+
+// logOncePerMinute logs a message at most once per minute to avoid log spam.
+//
+// The throttle is keyed on the message itself. A single shared timestamp (what
+// this used to be) means the first caller in any minute silences every other
+// caller: the per-target "TCPing skipped" notice fires on every cycle and used
+// to permanently suppress the "no SECRET configured" security warning, which
+// therefore never reached the log.
 func logOncePerMinute(message string) {
-	securityWarningMutex.Lock()
-	defer securityWarningMutex.Unlock()
+	logThrottleMutex.Lock()
+	defer logThrottleMutex.Unlock()
 
 	now := time.Now()
-	if now.Sub(lastSecurityWarningTime) >= 1*time.Minute {
-		log.Println(message)
-		lastSecurityWarningTime = now
+	if last, seen := logThrottleTimes[message]; seen && now.Sub(last) < logThrottleInterval {
+		return
 	}
+
+	if len(logThrottleTimes) >= logThrottleMaxEntries {
+		for msg, t := range logThrottleTimes {
+			if now.Sub(t) > logThrottleRetention {
+				delete(logThrottleTimes, msg)
+			}
+		}
+		// Still full of recent entries (a burst of distinct messages): forget
+		// them all. Pruning alone let such a burst grow the map without limit
+		// and rescanned all of it under the lock on every call; starting over
+		// costs at most one extra line per message.
+		if len(logThrottleTimes) >= logThrottleMaxEntries {
+			clear(logThrottleTimes)
+		}
+	}
+
+	log.Println(message)
+	logThrottleTimes[message] = now
 }
+
+// runCommandOutput runs an external command with a hard deadline and returns
+// its standard output.
+//
+// Every system probe the agent shells out to (df, sysctl, lscpu, wmic, ...)
+// runs on the push path, and several of them can block forever: `df` wedges on
+// a dead NFS/CIFS mount, `wmic` on a stuck WMI service, `lscpu` on a hung
+// sysfs. exec.Command applies no timeout whatsoever, so one hung probe used to
+// stall metric collection — and with it the 3-second push loop — indefinitely.
+//
+// On timeout the context kills the process and this returns ctx.Err()-flavoured
+// failure, which is the same error shape the call sites already handle: each
+// one falls back to its cached value or to the default it uses when the command
+// is missing, so a timed-out probe degrades exactly like an absent one.
+//
+// The kill reaches the whole process group, not only the direct child. Most
+// probes are `sh -c "a | b | c"` pipelines; killing sh alone left the rest of
+// the pipeline holding stdout open, Output() kept waiting for it to close, and
+// the deadline bounded nothing. WaitDelay covers a pipeline member that
+// outlives even that (stuck in uninterruptible I/O on a dead mount, or one
+// that left the group): once it expires the pipes are closed and the call
+// returns. A direct child stuck that way still blocks the call, as before;
+// the df probes that stat every mount are pipelines.
+func runCommandOutput(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	killProcessGroupOnCancel(cmd)
+	cmd.WaitDelay = commandWaitDelay
+	return cmd.Output()
+}
+
+// commandWaitDelay is how long runCommandOutput still waits for a killed
+// command's output pipes to close before closing them itself.
+const commandWaitDelay = 1 * time.Second
+
+const (
+	// probeCommandTimeout bounds the quick probes: df, sysctl, uname,
+	// systemd-detect-virt, sw_vers and the /proc greps.
+	probeCommandTimeout = 5 * time.Second
+	// slowProbeCommandTimeout bounds the probes that are routinely slow even
+	// on a healthy machine: wmic spins up a WMI query, lscpu walks every CPU,
+	// system_profiler builds a full hardware report and `top -l 2` samples for
+	// a second by design.
+	slowProbeCommandTimeout = 10 * time.Second
+)
 
 // Register client with server
 func registerWithServer() {
-	// Retry registration with exponential backoff - increased for cross-continent networks
+	// Retry registration with linear backoff: the pause before attempt i is
+	// (i+1) seconds, so 1 s, 2 s, 3 s … 10 s, about 55 s of waiting across all
+	// ten attempts. Deliberately not exponential — cross-continent registration
+	// usually succeeds after a few seconds, and doubling would push the last
+	// attempts minutes out.
 	maxRetries := 10 // Increased from 5 to handle high-latency networks (e.g., China to overseas)
+	// after the first push (see firstPushDone), however that went
+	select {
+	case <-firstPushDone:
+	case <-time.After(15 * time.Second):
+	}
 	for i := 0; i < maxRetries; i++ {
 		time.Sleep(time.Duration(i+1) * time.Second) // Wait before retry
 
@@ -592,7 +847,7 @@ func registerWithServer() {
 		}
 
 		// Add secret if provided via environment variable
-		if secret := envOr("SECRET", ""); secret != "" {
+		if secret != "" {
 			payload["secret"] = secret
 		}
 
@@ -624,7 +879,7 @@ func registerWithServer() {
 		if resp.StatusCode == http.StatusOK {
 			// Parse registration response to get initial TCPing targets for push mode
 			var regResp RegisterResponse
-			if body, readErr := io.ReadAll(resp.Body); readErr == nil {
+			if body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes)); readErr == nil {
 				if jsonErr := json.Unmarshal(body, &regResp); jsonErr == nil {
 					applyPushTCPingConfig(regResp.TCPingTargets, regResp.TCPingIntervalSecs)
 				}
@@ -635,7 +890,7 @@ func registerWithServer() {
 			return
 		} else {
 			// Read error response body for debugging
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 			resp.Body.Close()
 			cancel()
 			log.Printf("❌ Registration failed (attempt %d/%d): HTTP %d - %s", i+1, maxRetries, resp.StatusCode, string(body))
@@ -689,8 +944,8 @@ func startPeriodicRegistration() {
 		if ipv6 != "" {
 			payload["ipv6"] = ipv6
 		}
-		if s := envOr("SECRET", ""); s != "" {
-			payload["secret"] = s
+		if secret != "" {
+			payload["secret"] = secret
 		}
 
 		data, _ := json.Marshal(payload)
@@ -716,13 +971,13 @@ func startPeriodicRegistration() {
 		// connection reuse. For 200, parse TCPing config; for other statuses, discard.
 		if resp.StatusCode == http.StatusOK {
 			var regResp RegisterResponse
-			if body, readErr := io.ReadAll(resp.Body); readErr == nil {
+			if body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes)); readErr == nil {
 				if jsonErr := json.Unmarshal(body, &regResp); jsonErr == nil {
 					applyPushTCPingConfig(regResp.TCPingTargets, regResp.TCPingIntervalSecs)
 				}
 			}
 		} else {
-			io.ReadAll(resp.Body) //nolint:errcheck
+			io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes)) //nolint:errcheck
 		}
 		resp.Body.Close()
 		cancel()
@@ -771,11 +1026,52 @@ func handleMetricsRequest(w http.ResponseWriter, r *http.Request) {
 		logOncePerMinute("⚠️  SECURITY WARNING: /metrics endpoint is accessible without authentication. Please configure SECRET environment variable for security.")
 	}
 
-	// Collect system metrics
-	metrics := collectSystemMetrics()
+	// Serve the payload the push loop most recently collected, when it is still
+	// fresh.
+	//
+	// getCPUUsage and getNetworkStats are delta samplers: each one stores the
+	// counters it read and reports the change since the previous reading. They
+	// are package-level state shared by both paths, so collecting here would
+	// consume the interval the push loop is about to report and make the next
+	// push show a near-zero delta over a few milliseconds. A poller hitting
+	// /metrics (unauthenticated when SECRET is unset) could therefore distort
+	// every CPU and traffic figure the server records.
+	//
+	// The push loop runs unconditionally (see main), so the snapshot is the
+	// normal path. The fallback covers the first seconds after start, before
+	// the first push, and any future pull-only build with no push loop.
+	metrics, fresh := recentMetricsSnapshot()
+	if !fresh {
+		metrics = collectSystemMetrics()
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(metrics)
+}
+
+// metricsSnapshotMaxAge is how old the push loop's last payload may be and
+// still be served to a /metrics caller. The push loop collects every 3 s, so 5 s
+// keeps the endpoint on the snapshot path across one missed cycle while never
+// serving data a caller would consider stale.
+const metricsSnapshotMaxAge = 5 * time.Second
+
+// storeMetricsSnapshot records the payload the push loop just collected.
+func storeMetricsSnapshot(m metricPayload) {
+	lastPushedMetricsMu.Lock()
+	lastPushedMetrics = m
+	lastPushedMetricsTime = time.Now()
+	lastPushedMetricsMu.Unlock()
+}
+
+// recentMetricsSnapshot returns the most recent payload collected by the push
+// loop and whether it is younger than metricsSnapshotMaxAge.
+func recentMetricsSnapshot() (metricPayload, bool) {
+	lastPushedMetricsMu.Lock()
+	defer lastPushedMetricsMu.Unlock()
+	if lastPushedMetricsTime.IsZero() || time.Since(lastPushedMetricsTime) > metricsSnapshotMaxAge {
+		return metricPayload{}, false
+	}
+	return lastPushedMetrics, true
 }
 
 // Handle health check
@@ -785,15 +1081,83 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 // TCPingResponse represents the response from tcping
+//
+// Skipped means the agent could not attempt the probe from this host at all
+// (see classifyDialError); the reply is still HTTP 200 with success:false, but
+// the caller must treat it as "no measurement" rather than as packet loss.
 type TCPingResponse struct {
 	Latency float64 `json:"latency"` // Latency in milliseconds
 	Success bool    `json:"success"`
 	Error   string  `json:"error,omitempty"`
+	Skipped bool    `json:"skipped,omitempty"`
 }
 
 // TCPingRequest represents the request from backend
 type TCPingRequest struct {
 	Target string `json:"target"`
+}
+
+// validateTCPingTarget validates a TCPing target and returns a dial-ready
+// "host:port" form of it.
+//
+// It is the single source of truth for what the agent is willing to dial, used
+// both for targets pushed in by the backend over /tcping and for the target
+// list the server hands back in register/push responses:
+//   - length capped at 255 (RFC 1035 domain-name limit) to bound the work,
+//   - host/port split via net.SplitHostPort so IPv6 literals in brackets
+//     ("[::1]:443" → "::1", "443") survive; a target without a port defaults
+//     to port 80 on the bare host,
+//   - port must parse and fall in 1-65535,
+//   - host must match tcpingHostRegex, which rejects whitespace and anything
+//     that looks like shell/URL injection.
+//
+// The returned string is net.JoinHostPort(host, port), i.e. IPv6 literals come
+// back bracketed, which is what net.DialTimeout expects.
+func validateTCPingTarget(target string) (string, error) {
+	if target == "" {
+		return "", errors.New("target is required")
+	}
+
+	target = strings.TrimSpace(target)
+	if len(target) > 255 {
+		return "", errors.New("target address too long")
+	}
+
+	// Parse host/port. Prefer net.SplitHostPort because it correctly handles
+	// IPv6 literals wrapped in brackets ("[::1]:443" → "::1", "443"), which a
+	// naive strings.SplitN(":", 2) would mangle into ("[", ":1]:443") and
+	// silently reject every IPv6 TCPing target with a 400 error.
+	var host, portStr string
+	if h, p, splitErr := net.SplitHostPort(target); splitErr == nil {
+		host = strings.TrimSpace(h)
+		portStr = strings.TrimSpace(p)
+	} else {
+		// No port in target (or malformed). Default to port 80 on the bare
+		// host. This matches the previous behaviour for ":"-free inputs; for
+		// bracketed IPv6 literals without a port ("[::1]") we strip brackets.
+		host = strings.TrimSpace(target)
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+		portStr = "80"
+	}
+
+	if host == "" {
+		return "", errors.New("target host cannot be empty")
+	}
+
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", errors.New("invalid port number (must be 1-65535)")
+	}
+
+	// Validate host characters BEFORE reconstructing the dial target so we
+	// still reject injection-looking inputs.
+	if !tcpingHostRegex.MatchString(host) {
+		return "", errors.New("invalid target host format")
+	}
+
+	// net.JoinHostPort wraps IPv6 literals in brackets automatically
+	// ("::1" + "443" → "[::1]:443"), the format net.DialTimeout expects.
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 // Handle tcping request from backend
@@ -824,10 +1188,13 @@ func handleTCPingRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// SECURITY WARNING: No secret configured - allowing access for backward compatibility
-		// This is insecure and should be fixed by configuring SECRET environment variable
-		// Log warning only once per minute to avoid log spam
-		logOncePerMinute("⚠️  SECURITY WARNING: /tcping endpoint is accessible without authentication. Please configure SECRET environment variable for security.")
+		// SECURITY: No secret configured - refuse to run TCPing at all.
+		// /tcping turns the agent into an arbitrary TCP connect scanner, so
+		// unlike /metrics (read-only, kept open for backward compatibility) it
+		// is disabled outright until SECRET is configured.
+		logOncePerMinute("⚠️  SECURITY WARNING: /tcping endpoint is disabled because no SECRET environment variable is configured.")
+		http.Error(w, "tcping disabled: no SECRET configured", http.StatusForbidden)
+		return
 	}
 
 	// Parse target from request body
@@ -837,66 +1204,14 @@ func handleTCPingRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Target must be provided by backend - no default fallback
-	if tcpingReq.Target == "" {
-		http.Error(w, "target is required", http.StatusBadRequest)
+	// SECURITY: Validate and normalize target address (length, format,
+	// port range, host charset). Target must be provided by backend - no
+	// default fallback.
+	target, err := validateTCPingTarget(tcpingReq.Target)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	// SECURITY: Validate and normalize target address
-	// - Check length to prevent DoS attacks
-	// - Validate format (host:port or host)
-	// - Validate port range (1-65535)
-	target := strings.TrimSpace(tcpingReq.Target)
-	if len(target) > 255 {
-		// RFC 1035: Domain names are limited to 255 characters
-		http.Error(w, "target address too long", http.StatusBadRequest)
-		return
-	}
-
-	// Parse host/port. Prefer net.SplitHostPort because it correctly handles
-	// IPv6 literals wrapped in brackets ("[::1]:443" → "::1", "443"), which a
-	// naive strings.SplitN(":", 2) would mangle into ("[", ":1]:443") and
-	// silently reject every IPv6 TCPing target with a 400 error.
-	var host, portStr string
-	if h, p, splitErr := net.SplitHostPort(target); splitErr == nil {
-		host = strings.TrimSpace(h)
-		portStr = strings.TrimSpace(p)
-	} else {
-		// No port in target (or malformed). Default to port 80 on the bare
-		// host. This matches the previous behaviour for ":"-free inputs; for
-		// bracketed IPv6 literals without a port ("[::1]") we strip brackets.
-		host = strings.TrimSpace(target)
-		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-		portStr = "80"
-	}
-
-	// Validate host is not empty
-	if host == "" {
-		http.Error(w, "target host cannot be empty", http.StatusBadRequest)
-		return
-	}
-
-	// Validate port is a number and in valid range (1-65535)
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		http.Error(w, "invalid port number (must be 1-65535)", http.StatusBadRequest)
-		return
-	}
-
-	// Validate host characters BEFORE reconstructing the dial target so we
-	// still reject injection-looking inputs. Hostnames/IPv4/unbracketed IPv6
-	// all fit this set (colons in IPv6, dots, hyphens, alphanumerics).
-	hostnameRegex := regexp.MustCompile(`^[a-zA-Z0-9.\-:]+$`)
-	if !hostnameRegex.MatchString(host) {
-		http.Error(w, "invalid target host format", http.StatusBadRequest)
-		return
-	}
-
-	// Reconstruct a dial-ready target. net.JoinHostPort wraps IPv6 literals
-	// in brackets automatically ("::1" + "443" → "[::1]:443"), which is the
-	// format net.DialTimeout expects.
-	target = net.JoinHostPort(host, strconv.Itoa(port))
 
 	// Execute tcping to target specified by backend
 	latency, err := executeTCPing(target)
@@ -904,30 +1219,96 @@ func handleTCPingRequest(w http.ResponseWriter, r *http.Request) {
 	response := TCPingResponse{
 		Success: err == nil,
 		Latency: latency,
+		Skipped: classifyDialError(err),
 	}
 
 	if err != nil {
 		response.Error = err.Error()
-		log.Printf("❌ TCPing to %s failed: %v", target, err)
+		if response.Skipped {
+			// Throttled: a mis-targeted probe fails on every single poll, and
+			// the operator only needs to be told once why this target has no
+			// data. Still HTTP 200 — the caller distinguishes via "skipped".
+			logOncePerMinute(fmt.Sprintf("⏭️  TCPing to %s skipped: %v (this host cannot reach that address family — reporting no data instead of packet loss)", target, err))
+		} else {
+			log.Printf("❌ TCPing to %s failed: %v", target, err)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
 }
 
-// Execute tcping command
-func executeTCPing(target string) (float64, error) {
-	// Use net.DialTimeout to measure TCP connection latency
-	// Use shorter timeout (3 seconds) to avoid blocking the HTTP request handler too long
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", target, 3*time.Second)
-	if err != nil {
-		return 0, fmt.Errorf("connection failed: %v", err)
+// classifyDialError reports whether a failed TCPing dial means the probe could
+// not be attempted from this host at all, as opposed to the target being down.
+//
+// The motivating bug: a monitored machine with no IPv6 connectivity is given an
+// IPv6 tcping target. Every probe fails in ~0 ms with ENETUNREACH, the agent
+// reports success:false, and the dashboard shows a flat 50 % packet loss for a
+// probe that never once left the box. "Cannot attempt" and "target down" are
+// different facts and must be reported differently.
+//
+// Only three errnos qualify (per platform, see tcping_errno_unix.go /
+// tcping_errno_windows.go): ENETUNREACH, EAFNOSUPPORT and EADDRNOTAVAIL — no
+// route for that address family, family disabled outright, or no local source
+// address to bind. Everything else stays loss: a timeout (no errno at all),
+// ECONNREFUSED (the host answered with an RST, so it is up), EHOSTUNREACH (the
+// network is reachable, that one host is not), EINVAL (a malformed target such
+// as a link-local literal missing its zone) and DNS failures (*net.DNSError,
+// which carries no syscall.Errno).
+//
+// The error chain from net.DialTimeout is
+// *net.OpError → *os.SyscallError → syscall.Errno, and both links implement
+// Unwrap, so a single errors.As reaches the errno regardless of depth. It also
+// sees through executeTCPing's own %w wrapping.
+func classifyDialError(err error) (skipped bool) {
+	if err == nil {
+		return false
 	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	return isUnattemptableErrno(errno)
+}
+
+// Execute tcping command
+//
+// The returned error wraps the dial error with %w so callers can hand it to
+// classifyDialError; the message text is unchanged from the %v form that the
+// /tcping response has always reported.
+func executeTCPing(target string) (float64, error) {
+	// The latency is the TCP handshake alone. Targets are often host names,
+	// and the lookup runs inside the dial: without a local DNS cache every
+	// sample carried a resolver round trip (tens of ms on a VPS that asks
+	// 8.8.8.8). Control runs right before connect(2) for each address tried,
+	// so the connection that won is timed from its own start.
+	// Short timeout (3 seconds) so the HTTP request handler is not blocked long.
+	var startsMu sync.Mutex
+	starts := make(map[string]time.Time, 2)
+	dialer := net.Dialer{
+		Timeout: 3 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			startsMu.Lock()
+			starts[address] = time.Now()
+			startsMu.Unlock()
+			return nil
+		},
+	}
+	begin := time.Now()
+	conn, err := dialer.Dial("tcp", target)
+	if err != nil {
+		return 0, fmt.Errorf("connection failed: %w", err)
+	}
+	end := time.Now()
 	defer conn.Close()
 
-	latency := time.Since(start).Seconds() * 1000 // Convert to milliseconds
-	return latency, nil
+	startsMu.Lock()
+	start, ok := starts[conn.RemoteAddr().String()]
+	startsMu.Unlock()
+	if !ok {
+		start = begin
+	}
+	return float64(end.Sub(start).Nanoseconds()) / 1e6, nil // milliseconds
 }
 
 // pushHTTPClient is a dedicated HTTP client for push requests.
@@ -941,12 +1322,20 @@ var (
 func getPushHTTPClient() *http.Client {
 	pushHTTPClientOnce.Do(func() {
 		pushHTTPClient = &http.Client{
-			Timeout: 8 * time.Second, // Must be < push interval × offline_threshold / push_interval
+			Timeout:       8 * time.Second, // Must be < push interval × offline_threshold / push_interval
+			CheckRedirect: refuseRedirectAway,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout:   6 * time.Second,
 					KeepAlive: 120 * time.Second,
 				}).DialContext,
+				// HTTP/2 where the server speaks it (Cloudflare does): a custom
+				// DialContext turns Go's HTTP/2 off unless asked for, and over
+				// HTTP/1.1 the headers of a push and its answer (about 1.1 KB
+				// through Cloudflare) outweigh the data. Measured through
+				// Cloudflare: 1,965 → 1,181 bytes a push. Plain-HTTP servers
+				// stay on HTTP/1.1.
+				ForceAttemptHTTP2:     true,
 				TLSHandshakeTimeout:   6 * time.Second,
 				ResponseHeaderTimeout: 6 * time.Second,
 				MaxIdleConns:          10,
@@ -958,134 +1347,225 @@ func getPushHTTPClient() *http.Client {
 	return pushHTTPClient
 }
 
+// pushOutcome is how a push ended, which decides when the next one goes.
+type pushOutcome int
+
+const (
+	pushDelivered pushOutcome = iota // HTTP 200
+	pushRejected                     // 401/404: this ID or secret is not accepted here
+	pushFailed                       // no answer, a timeout, a 5xx…: the server or the way to it is in trouble
+)
+
+// While the server takes them, pushes go every pushInterval. After a failure
+// each next push waits twice as long, up to pushBackoffMax, so a struggling
+// server or CDN is not asked every 3 s, each time with the whole backlog; the
+// cap stays under the server's 30 s offline limit, so a server that is back
+// sees the agent at once. A rejected push cannot succeed until an admin acts
+// (an unknown ID, a wrong secret): once a minute.
+const (
+	pushInterval     = 3 * time.Second
+	pushBackoffMax   = 24 * time.Second
+	pushRejectedWait = time.Minute
+	// The first push goes this long after start (the CPU and traffic figures
+	// need an interval), and before the registration: see firstPushDone.
+	pushFirstDelay = 1500 * time.Millisecond
+)
+
+func nextPushWait(outcome pushOutcome, last time.Duration) time.Duration {
+	switch outcome {
+	case pushDelivered:
+		return pushInterval
+	case pushRejected:
+		return pushRejectedWait
+	}
+	w := 2 * last
+	if w < 2*pushInterval {
+		w = 2 * pushInterval
+	}
+	if w > pushBackoffMax {
+		w = pushBackoffMax
+	}
+	return w
+}
+
+// firstPushDone closes once the first push has been answered (or has failed).
+// The registration waits for it: a server that has a registration with an
+// address and no push yet polls http://<address>:<port>/metrics, and that
+// request carries SECRET in clear text. Pushed first, the agent is a push
+// client before it registers, and is never polled.
+var (
+	firstPushDone     = make(chan struct{})
+	firstPushDoneOnce sync.Once
+)
+
+func markFirstPushDone() { firstPushDoneOnce.Do(func() { close(firstPushDone) }) }
+
+// requeueTCPingResults puts drained results back in front of the queue.
+func requeueTCPingResults(results []ClientTCPingResult) {
+	if len(results) == 0 {
+		return
+	}
+	pendingTCPingResultsMu.Lock()
+	combined := append(results, pendingTCPingResults...)
+	if len(combined) > maxPendingTCPingResults {
+		combined = combined[len(combined)-maxPendingTCPingResults:]
+	}
+	pendingTCPingResults = combined
+	pendingTCPingResultsMu.Unlock()
+}
+
+// pushOnce collects the metrics, sends them with the queued TCPing results and
+// reads the answer. detail says why a push did not get through (for the log).
+func pushOnce(httpClient *http.Client) (pushOutcome, string) {
+	// Collect current system metrics. This loop owns the CPU/network delta
+	// samplers; the snapshot it publishes is what /metrics serves, so a
+	// pull never rebases those samplers mid-interval.
+	metrics := collectSystemMetrics()
+	storeMetricsSnapshot(metrics)
+
+	// Drain any pending TCPing results accumulated by startPushTCPingLoop.
+	// We drain into a local variable and put them back on any transient
+	// failure (marshal error, request error, 5xx) so a flaky network never
+	// loses a measurement. The one case where drained results are dropped
+	// on purpose is a 404/401 reply — see that branch below.
+	pendingTCPingResultsMu.Lock()
+	tcpingResults := pendingTCPingResults
+	pendingTCPingResults = nil
+	pendingTCPingResultsMu.Unlock()
+
+	// Build push payload (metric fields are inlined via embedding)
+	pushPayload := struct {
+		metricPayload
+		Secret        string               `json:"secret,omitempty"`
+		TCPingResults []ClientTCPingResult `json:"tcping_results,omitempty"`
+	}{
+		metricPayload: metrics,
+		TCPingResults: tcpingResults,
+	}
+	if secret != "" {
+		pushPayload.Secret = secret
+	}
+
+	data, err := json.Marshal(pushPayload)
+	if err != nil {
+		requeueTCPingResults(tcpingResults)
+		return pushFailed, "encoding the push: " + err.Error()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", serverBase+"/api/clients/push", strings.NewReader(string(data)))
+	if err != nil {
+		requeueTCPingResults(tcpingResults)
+		return pushFailed, err.Error()
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "PulseClient/1.0")
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		// Push failed — put TCPing results back so they are included in the next push
+		requeueTCPingResults(tcpingResults)
+		return pushFailed, err.Error()
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		if metrics.Hardware != nil {
+			markHardwarePushed(metrics.Hardware.CollectedAt)
+		}
+		// Parse updated TCPing config from server response (bounded to
+		// maxResponseBodyBytes like every other response the agent reads).
+		// json.NewDecoder reads the full small body into its buffer in one
+		// syscall, so resp.Body is at EOF after Decode; no extra drain needed.
+		var pushResp ClientPushResponse
+		if decErr := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBodyBytes)).Decode(&pushResp); decErr == nil {
+			applyPushTCPingConfig(pushResp.TCPingTargets, pushResp.TCPingIntervalSecs)
+		} else {
+			// Decode failed — drain remainder to enable connection reuse
+			io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes)) //nolint:errcheck
+		}
+		return pushDelivered, ""
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized:
+		// The server does not know this client ID, or the secret is wrong.
+		// These results are discarded on purpose — this is the deliberate
+		// exception to "no result is lost on failure". Retrying cannot help
+		// (both conditions persist until an admin re-registers the client or
+		// fixes SECRET) and re-queueing would grow the backlog until the cap
+		// evicts the measurements anyway.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return pushRejected, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	default:
+		// Transient server error — preserve TCPing results for next cycle
+		io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes)) //nolint:errcheck // drain to enable connection reuse
+		requeueTCPingResults(tcpingResults)
+		return pushFailed, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+}
+
+// pushLog says in the agent's log when pushes stop getting through and when
+// they do again; a lasting rejection is repeated once an hour (an agent whose
+// system was deleted, or whose secret changed, used to push forever without
+// a word).
+type pushLog struct {
+	state    pushOutcome
+	since    time.Time
+	failures int
+	said     time.Time
+}
+
+func (l *pushLog) note(outcome pushOutcome, detail string, wait time.Duration, now time.Time) {
+	changed := outcome != l.state
+	switch {
+	case outcome == pushDelivered && changed:
+		log.Printf("✅ Pushes reach the server again (after %d failed, %s)", l.failures, now.Sub(l.since).Round(time.Second))
+	case outcome == pushFailed && changed:
+		log.Printf("⚠️  Push failed (%s); retrying with a growing pause, up to %s", detail, pushBackoffMax)
+	case outcome == pushRejected && (changed || now.Sub(l.said) >= time.Hour):
+		log.Printf("❌ The server rejected the push (%s): check AGENT_ID and SECRET against the system in the admin page; retrying every %s", detail, wait)
+		l.said = now
+	}
+	if changed {
+		l.state, l.since, l.failures = outcome, now, 0
+	}
+	if outcome != pushDelivered {
+		l.failures++
+	}
+}
+
 // startPushLoop pushes collected system metrics to the server every 3 seconds.
 // This enables NAT and outbound-only clients to work without the server needing
 // to make inbound connections.  Push is always active; pull (HTTP server) remains
 // available as a parallel path for directly reachable clients.
 func startPushLoop() {
-	// Short initial delay so the first registration can complete before we push.
-	time.Sleep(4 * time.Second)
+	// The CPU and network figures are the change since the last reading:
+	// take one now, so the first push reports the seconds since start
+	// instead of 0 (it reported 0 % and 0 B/s after every start or update).
+	getCPUUsage()
+	getNetworkStats()
+	// and read the disks now, so the first push need not wait for df
+	go readDiskTotals()
 
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	time.Sleep(pushFirstDelay)
 
 	httpClient := getPushHTTPClient()
-
-	for range ticker.C {
-		// Collect current system metrics (uses the same caching as pull mode)
-		metrics := collectSystemMetrics()
-
-		// Drain any pending TCPing results accumulated by startPushTCPingLoop.
-		// We drain into a local variable but put them back if the push fails so
-		// no results are silently discarded on transient network errors.
-		pendingTCPingResultsMu.Lock()
-		tcpingResults := pendingTCPingResults
-		pendingTCPingResults = nil
-		pendingTCPingResultsMu.Unlock()
-
-		// Build push payload (metric fields are inlined via embedding)
-		pushPayload := struct {
-			metricPayload
-			Secret        string               `json:"secret,omitempty"`
-			TCPingResults []ClientTCPingResult `json:"tcping_results,omitempty"`
-		}{
-			metricPayload: metrics,
-			TCPingResults: tcpingResults,
-		}
-		if secret != "" {
-			pushPayload.Secret = secret
-		}
-
-		data, err := json.Marshal(pushPayload)
-		if err != nil {
-			// Put TCPing results back so they are not lost
-			if len(tcpingResults) > 0 {
-				pendingTCPingResultsMu.Lock()
-				combined := append(tcpingResults, pendingTCPingResults...)
-				if len(combined) > maxPendingTCPingResults {
-					combined = combined[len(combined)-maxPendingTCPingResults:]
-				}
-				pendingTCPingResults = combined
-				pendingTCPingResultsMu.Unlock()
-			}
-			continue
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		req, reqErr := http.NewRequestWithContext(ctx, "POST", serverBase+"/api/clients/push", strings.NewReader(string(data)))
-		if reqErr != nil {
-			cancel()
-			// Put TCPing results back
-			if len(tcpingResults) > 0 {
-				pendingTCPingResultsMu.Lock()
-				combined := append(tcpingResults, pendingTCPingResults...)
-				if len(combined) > maxPendingTCPingResults {
-					combined = combined[len(combined)-maxPendingTCPingResults:]
-				}
-				pendingTCPingResults = combined
-				pendingTCPingResultsMu.Unlock()
-			}
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "PulseClient/1.0")
-		if secret != "" {
-			req.Header.Set("Authorization", "Bearer "+secret)
-		}
-
-		resp, doErr := httpClient.Do(req)
-		if doErr != nil {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			cancel()
-			// Push failed — put TCPing results back so they are included in the next push
-			if len(tcpingResults) > 0 {
-				pendingTCPingResultsMu.Lock()
-				combined := append(tcpingResults, pendingTCPingResults...)
-				if len(combined) > maxPendingTCPingResults {
-					combined = combined[len(combined)-maxPendingTCPingResults:]
-				}
-				pendingTCPingResults = combined
-				pendingTCPingResultsMu.Unlock()
-			}
-			continue
-		}
-
-		if resp.StatusCode == http.StatusOK {
-			if metrics.Hardware != nil {
-				markHardwarePushed(metrics.Hardware.CollectedAt)
-			}
-			// Parse updated TCPing config from server response.
-			// json.NewDecoder reads the full small body into its buffer in one
-			// syscall, so resp.Body is at EOF after Decode; no extra drain needed.
-			var pushResp ClientPushResponse
-			if decErr := json.NewDecoder(resp.Body).Decode(&pushResp); decErr == nil {
-				applyPushTCPingConfig(pushResp.TCPingTargets, pushResp.TCPingIntervalSecs)
-			} else {
-				// Decode failed — drain remainder to enable connection reuse
-				io.ReadAll(resp.Body) //nolint:errcheck
-			}
-		} else if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized {
-			// Server doesn't know this client ID or secret is wrong.
-			// TCPing results are genuinely not needed if the server rejects us.
-			// Don't put them back to avoid infinite accumulation.
-			io.ReadAll(resp.Body) //nolint:errcheck // drain to enable connection reuse
-		} else {
-			// Transient server error — preserve TCPing results for next cycle
-			io.ReadAll(resp.Body) //nolint:errcheck // drain to enable connection reuse
-			if len(tcpingResults) > 0 {
-				pendingTCPingResultsMu.Lock()
-				combined := append(tcpingResults, pendingTCPingResults...)
-				if len(combined) > maxPendingTCPingResults {
-					combined = combined[len(combined)-maxPendingTCPingResults:]
-				}
-				pendingTCPingResults = combined
-				pendingTCPingResultsMu.Unlock()
-			}
-		}
-		resp.Body.Close()
-		cancel()
+	wait := pushInterval
+	logState := &pushLog{state: pushDelivered, since: time.Now()}
+	for {
+		began := time.Now()
+		outcome, detail := pushOnce(httpClient)
+		markFirstPushDone()
+		wait = nextPushWait(outcome, wait)
+		logState.note(outcome, detail, wait, time.Now())
+		// the rhythm is kept from the start of each push, as the 3 s ticker did
+		time.Sleep(time.Until(began.Add(wait)))
 	}
 }
 
@@ -1103,24 +1583,44 @@ func currentPushTCPingConfig() ([]string, int) {
 	return targets, interval
 }
 
+// tcpingConcurrency bounds the dials of one round: 64 targets dialled at
+// once on one vCPU slowed each other (a loopback probe's p99 went from
+// under 1 ms to 38 ms).
+const tcpingConcurrency = 8
+
 // measureTCPingOnce runs a concurrent TCPing dial for every configured target
-// and stamps each result with the real MeasuredAt timestamp. Results are queued
-// for startPushLoop to deliver on the next 3-second push cycle.
+// (tcpingConcurrency at a time) and stamps each result with the time its dial
+// started. Results are queued for startPushLoop to deliver on the next
+// 3-second push cycle.
 func measureTCPingOnce(targets []string) {
 	if len(targets) == 0 {
 		return
 	}
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, tcpingConcurrency)
 	for _, target := range targets {
 		wg.Add(1)
 		go func(tgt string) {
 			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			// Stamped when the dial starts: a lost probe was stamped when its
+			// 3 s timeout ran out, after the rest of its round.
+			startedAt := time.Now().UTC()
 			latency, err := executeTCPing(tgt)
+			skipped := classifyDialError(err)
+			if skipped {
+				// Throttled: this fires on every cycle for a mis-targeted
+				// probe (e.g. an IPv6 target on a v4-only host), so log the
+				// reason at most once a minute rather than per probe.
+				logOncePerMinute(fmt.Sprintf("⏭️  TCPing target %s skipped: %v (this host cannot reach that address family — reporting no data instead of packet loss)", tgt, err))
+			}
 			result := ClientTCPingResult{
 				Target:     tgt,
 				Latency:    latency,
 				Success:    err == nil,
-				MeasuredAt: time.Now().UTC(),
+				MeasuredAt: startedAt,
+				Skipped:    skipped,
 			}
 			pendingTCPingResultsMu.Lock()
 			if len(pendingTCPingResults) >= maxPendingTCPingResults {
@@ -1148,18 +1648,30 @@ func measureTCPingOnce(targets []string) {
 //
 //  2. MEASURE — produce one chart point at the current time.
 //
-//  3. TIME-DRIVEN WAIT — sleep exactly `interval` seconds before the next
-//     measurement. If the admin changes the interval mid-sleep the timer is
-//     reset to the NEW interval (fresh "N seconds from now"); we do NOT shoot
-//     an extra measurement just because the interval changed. This keeps the
-//     chart gap after a change equal to the new interval instead of producing
-//     a misleading "bonus" point right after the change.
+//  3. TIME-DRIVEN WAIT — wait until `interval` seconds have passed since the
+//     START of the measurement, not since it finished. The measurement itself
+//     takes as long as the slowest target's dial (up to the TCPing timeout), so
+//     sleeping the full interval afterwards would make the real period
+//     `interval + measurement`: with a 5 s interval and targets that time out
+//     after 3 s, points would land 8 s apart and the chart would drift steadily
+//     away from the configured cadence. A measurement that overruns its own
+//     interval simply schedules the next one immediately (no negative wait, no
+//     catch-up burst).
+//
+//     If the admin changes the interval mid-wait the schedule restarts from
+//     that moment (fresh "N seconds from now"); we do NOT shoot an extra
+//     measurement just because the interval changed. This keeps the chart gap
+//     after a change equal to the new interval instead of producing a
+//     misleading "bonus" point right after the change.
 //
 // Net effect for any admin interval N:
 //   - First point: ≤ 5 s after client start (or sooner via signal shortcut).
-//   - Every subsequent point: exactly N seconds after the previous one, with
-//     the server-side timestamp taken from the client's MeasuredAt (so the
-//     3-second push cycle no longer quantises the chart).
+//   - Every subsequent point: N seconds after the previous one — measured
+//     start-to-start, so the measurement's own duration is absorbed by the
+//     wait — with the server-side timestamp taken from the client's MeasuredAt
+//     (so the 3-second push cycle no longer quantises the chart). Only a
+//     measurement slower than N itself stretches the gap, and then only by its
+//     own overrun.
 //   - Changing N from 5→100 or 60→5 in the admin page takes effect within
 //     one push cycle (≤ 3 s) without producing out-of-schedule points.
 func startPushTCPingLoop() {
@@ -1171,25 +1683,29 @@ func startPushTCPingLoop() {
 
 	for {
 		// ── MEASURE ────────────────────────────────────────────────────
+		// cycleStart anchors the schedule: the next point is due `interval`
+		// seconds after this instant, however long the measurement takes.
+		cycleStart := time.Now()
 		targets, _ := currentPushTCPingConfig()
 		measureTCPingOnce(targets)
 
 		// ── TIME-DRIVEN WAIT ───────────────────────────────────────────
-		// Inner loop keeps us on a strict "N seconds since last measurement"
-		// schedule. Interval changes restart the timer instead of jumping
-		// straight to another measurement.
+		// Inner loop keeps us on a strict "N seconds since the last cycle
+		// started" schedule. Interval changes re-anchor the schedule instead
+		// of jumping straight to another measurement.
 	wait:
 		for {
 			_, interval := currentPushTCPingConfig()
-			timer := time.NewTimer(time.Duration(interval) * time.Second)
+			timer := time.NewTimer(tcpingWaitDuration(interval, time.Since(cycleStart)))
 			select {
 			case <-pushTCPingIntervalChanged:
 				if !timer.Stop() {
 					<-timer.C
 				}
-				// Loop around: re-read the new interval and start a fresh
-				// sleep. No measurement happens here — the next point will
-				// land exactly `new interval` seconds from now.
+				// Re-anchor to now and loop around to re-read the new
+				// interval. No measurement happens here — the next point
+				// will land exactly `new interval` seconds from now.
+				cycleStart = time.Now()
 				continue
 			case <-timer.C:
 				// Normal tick — proceed to the next measurement.
@@ -1197,6 +1713,24 @@ func startPushTCPingLoop() {
 			}
 		}
 	}
+}
+
+// tcpingWaitDuration returns how long to wait before the next TCPing
+// measurement, given the configured interval in seconds and how much time has
+// already elapsed since the current cycle started.
+//
+// The result is clamped at zero: a cycle whose measurement outran its own
+// interval starts the next one immediately rather than trying to make up the
+// lost time with back-to-back measurements.
+func tcpingWaitDuration(intervalSec int, elapsed time.Duration) time.Duration {
+	if intervalSec < 0 {
+		intervalSec = 0
+	}
+	wait := time.Duration(intervalSec)*time.Second - elapsed
+	if wait < 0 {
+		return 0
+	}
+	return wait
 }
 
 // Collect system metrics
@@ -1272,7 +1806,7 @@ func getOSInfo() OSInfo {
 			// unexpected format we fall back to the plain "macOS"
 			// string rather than logging noise.
 			name = "macOS"
-			if out, err := exec.Command("sw_vers", "-productVersion").Output(); err == nil {
+			if out, err := runCommandOutput(probeCommandTimeout, "sw_vers", "-productVersion"); err == nil {
 				if v := strings.TrimSpace(string(out)); v != "" {
 					if mn := macOSMarketingName(v); mn != "" {
 						name = fmt.Sprintf("macOS %s %s", mn, v)
@@ -1286,7 +1820,14 @@ func getOSInfo() OSInfo {
 			name = "Windows"
 			icon = "logos:microsoft-windows-icon"
 		default:
-			name = strings.ToUpper(osName[:1]) + osName[1:]
+			// Capitalise the GOOS string ("freebsd" → "Freebsd"). GOOS values
+			// are ASCII and single-word, so this needs none of the Unicode
+			// word-boundary machinery strings.Title used to apply (and got
+			// wrong, which is why it is deprecated).
+			name = osName
+			if name != "" {
+				name = strings.ToUpper(name[:1]) + name[1:]
+			}
 			icon = "devicon:linux"
 		}
 
@@ -1295,7 +1836,29 @@ func getOSInfo() OSInfo {
 	return *osInfoCache
 }
 
+// proxmoxMarkers: a program each Proxmox product installs on the host itself
+// (never in its guests). Tests point them elsewhere.
+var proxmoxMarkers = []struct{ path, name string }{
+	{"/usr/bin/pveversion", "Proxmox VE"},
+	{"/usr/sbin/proxmox-backup-manager", "Proxmox Backup Server"},
+	{"/usr/bin/proxmox-backup-manager", "Proxmox Backup Server"},
+}
+
+// proxmoxProduct names the Proxmox product this host runs, "" for none. Both
+// are Debian underneath, so a Proxmox VE host was shown as Debian.
+func proxmoxProduct() string {
+	for _, m := range proxmoxMarkers {
+		if _, err := os.Stat(m.path); err == nil {
+			return m.name
+		}
+	}
+	return ""
+}
+
 func detectLinuxDistro() string {
+	if p := proxmoxProduct(); p != "" {
+		return p
+	}
 	// Try to detect Linux distribution from /etc/os-release
 	data, err := os.ReadFile("/etc/os-release")
 	if err == nil {
@@ -1476,6 +2039,13 @@ func isPrivateIP(ip net.IP) bool {
 		if ip4[0] == 192 && ip4[1] == 168 {
 			return true
 		}
+		// Carrier-grade NAT: 100.64.0.0/10 (RFC 6598). Handed out by mobile
+		// networks and by some VPS/IPv4-exhausted providers. It is not
+		// reachable from the internet, so reporting one as the machine's
+		// public address is as wrong as reporting a 10.x address.
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
 		// Link-local: 169.254.0.0/16
 		if ip4[0] == 169 && ip4[1] == 254 {
 			return true
@@ -1487,7 +2057,13 @@ func isPrivateIP(ip net.IP) bool {
 		return false
 	}
 
-	// Check IPv6 private ranges
+	// Check IPv6 private ranges.
+	// Guard the length first: To4 has already handled every 4-byte form, so
+	// anything that is not a 16-byte address here is malformed. Treat it as
+	// non-public instead of indexing past the end of the slice.
+	if len(ip) != net.IPv6len {
+		return true
+	}
 	// Loopback: ::1
 	if ip.IsLoopback() {
 		return true
@@ -1519,7 +2095,11 @@ func isPrivateIP(ip net.IP) bool {
 func getIPAddresses() (ipv4, ipv6 string) {
 	ipCacheMutex.RLock()
 	v4, v6 := ipv4Cache, ipv6Cache
-	cacheOk := !ipCacheTime.IsZero() && time.Since(ipCacheTime) < ipCacheTTL
+	ttl := ipCacheTTL
+	if v4 == "" && v6 == "" {
+		ttl = ipRetryTTL
+	}
+	cacheOk := !ipCacheTime.IsZero() && time.Since(ipCacheTime) < ttl
 	coldStart := ipCacheTime.IsZero()
 	ipCacheMutex.RUnlock()
 
@@ -1530,11 +2110,27 @@ func getIPAddresses() (ipv4, ipv6 string) {
 	if coldStart {
 		// Very first call: block until we have real IPs so the first push payload
 		// is populated correctly.  This happens once at startup.
-		v4, v6 = detectIPAddresses()
+		//
+		// Callers that arrive while it runs (the push loop, early /metrics
+		// requests) wait for that one detection rather than each starting their
+		// own dozen outbound lookups.
+		ipColdStartMu.Lock()
+		defer ipColdStartMu.Unlock()
+		ipCacheMutex.RLock()
+		done := !ipCacheTime.IsZero()
+		v4, v6 = ipv4Cache, ipv6Cache
+		ipCacheMutex.RUnlock()
+		if done {
+			return v4, v6
+		}
+		v4, v6 = detectIPAddressesFn()
 		ipCacheMutex.Lock()
 		ipv4Cache = v4
 		ipv6Cache = v6
 		ipCacheTime = time.Now()
+		if v4 != "" || v6 != "" {
+			ipDetectedAt = ipCacheTime
+		}
 		ipCacheMutex.Unlock()
 		return v4, v6
 	}
@@ -1542,17 +2138,58 @@ func getIPAddresses() (ipv4, ipv6 string) {
 	// Cache stale (post-startup): refresh in the background so the push loop is
 	// never blocked by external IP-echo API latency (up to 8 s worst-case).
 	// The stale IPs are returned immediately; the next push cycle gets fresh IPs.
-	go func() {
-		newV4, newV6 := detectIPAddresses()
-		ipCacheMutex.Lock()
-		ipv4Cache = newV4
-		ipv6Cache = newV6
-		ipCacheTime = time.Now()
+	//
+	// Only one refresh may be in flight. A refresh takes seconds and issues a
+	// dozen outbound requests; meanwhile every caller still sees a stale cache,
+	// so without this flag each of them starts another full refresh. The push
+	// loop alone calls this every 3 s, and /metrics — unauthenticated when no
+	// SECRET is configured — calls it once per request, so an unthrottled
+	// poller could multiply into an outbound request flood.
+	ipCacheMutex.Lock()
+	if ipRefreshInFlight {
+		// Someone is already refreshing; hand back what we have.
+		v4, v6 = ipv4Cache, ipv6Cache
 		ipCacheMutex.Unlock()
+		return v4, v6
+	}
+	ipRefreshInFlight = true
+	ipCacheMutex.Unlock()
+
+	go func() {
+		newV4, newV6 := detectIPAddressesFn()
+		ipCacheMutex.Lock()
+		defer ipCacheMutex.Unlock()
+		ipRefreshInFlight = false
+		// A refresh that finds nothing (echo services unreachable for a
+		// while) keeps the last known addresses instead of reporting none,
+		// which would make the server fall back to the connection source.
+		// Not forever, though: after ten minutes without a successful
+		// detection the addresses are dropped, so a machine whose address
+		// really changed while detection stays broken lets the server take
+		// over rather than reporting the old address indefinitely.
+		if newV4 != "" || newV6 != "" {
+			ipDetectedAt = time.Now()
+		}
+		stale := !ipDetectedAt.IsZero() && time.Since(ipDetectedAt) > ipKeepStaleFor
+		if newV4 != "" {
+			ipv4Cache = newV4
+		} else if stale {
+			ipv4Cache = ""
+		}
+		if newV6 != "" {
+			ipv6Cache = newV6
+		} else if stale {
+			ipv6Cache = ""
+		}
+		ipCacheTime = time.Now()
 	}()
 
 	return v4, v6
 }
+
+// detectIPAddressesFn indirects detectIPAddresses so tests can substitute a
+// stub for the network-dependent detection. Production code never reassigns it.
+var detectIPAddressesFn = detectIPAddresses
 
 // detectIPAddresses detects the machine's public IPv4 and IPv6 addresses.
 //
@@ -1660,35 +2297,22 @@ func scanInterfaceIPs() (ipv4, ipv6 string) {
 	return ipv4, ipv6
 }
 
-// getPublicIPv4 fetches the public IPv4 address from external APIs.
-// Uses parallel requests (first-wins) so a slow or unreachable service does not
-// block detection.  Each goroutine gets its own per-request timeout, avoiding
-// the shared-context starvation bug of the old sequential approach.
-func getPublicIPv4() string {
-	services := []string{
-		// Plain-text IP-echo services — most reliable and fast
-		"https://api4.my-ip.io/ip", // IPv4-forced endpoint
-		"https://api.ipify.org",
-		"https://icanhazip.com",
-		"https://ipinfo.io/ip", // ipinfo.io — accurate and widely available
-		"http://api.ipify.org", // HTTP fallback (useful behind TLS-stripping proxies)
-		"http://icanhazip.com",
-		"http://ip.sb",
-		"http://myip.ipip.net", // China-friendly
-		"http://ip.3322.net",   // China-friendly
-		"http://ifconfig.me/ip",
-	}
+// Budgets for one public-IP detection pass. The HTTPS phase and the plaintext
+// fallback phase together stay inside publicIPTotalBudget, which is the 8 s
+// worst case getIPAddresses documents.
+const (
+	publicIPTotalBudget       = 8 * time.Second
+	publicIPHTTPSBudget       = 6 * time.Second
+	publicIPFallbackMinBudget = 2 * time.Second
+)
 
-	// Result channel is buffered so goroutines never block on send.
-	resultCh := make(chan string, len(services))
-
-	// Overall deadline: if no service replies within 8 s we give up.
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	// Dedicated lightweight client for IP detection — no keepalive needed here.
-	detectionClient := &http.Client{
-		Timeout: 5 * time.Second, // per-request timeout (independent of other goroutines)
+// newIPDetectionClient builds the lightweight one-shot HTTP client used for
+// IP-echo queries. No connection reuse is wanted here, and each request carries
+// its own timeout so one dead service cannot starve the others.
+func newIPDetectionClient() *http.Client {
+	return &http.Client{
+		Timeout:       5 * time.Second, // per-request timeout (independent of other goroutines)
+		CheckRedirect: refuseHTTPSDowngrade,
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout: 4 * time.Second,
@@ -1698,9 +2322,36 @@ func getPublicIPv4() string {
 			DisableKeepAlives:     true, // no connection reuse needed for one-shot detection
 		},
 	}
+}
+
+// raceIPEchoServices queries every service concurrently and returns the first
+// reply that parses as an address `accept` approves of, or "" if none does
+// within the budget. Losing goroutines are abandoned; the buffered channel
+// means they never block on send.
+func raceIPEchoServices(services []string, budget time.Duration, accept func(net.IP) bool) string {
+	if len(services) == 0 || budget <= 0 {
+		return ""
+	}
+
+	resultCh := make(chan string, len(services))
+
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+
+	detectionClient := newIPDetectionClient()
+
+	// done closes once every service has finished. Without it a phase in which
+	// all services fail fast (DNS refused, HTTP 500) would still sit out its
+	// whole budget, which in the HTTPS phase leaves the plaintext fallback with
+	// only the minimum budget instead of the seconds it should have inherited.
+	var wg sync.WaitGroup
+	done := make(chan struct{})
 
 	for _, svc := range services {
+		wg.Add(1)
 		go func(url string) {
+			defer wg.Done()
+
 			reqCtx, reqCancel := context.WithTimeout(ctx, 5*time.Second)
 			defer reqCancel()
 
@@ -1720,7 +2371,7 @@ func getPublicIPv4() string {
 			if resp.StatusCode != http.StatusOK {
 				return
 			}
-			body, err := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 			if err != nil {
 				return
 			}
@@ -1730,7 +2381,7 @@ func getPublicIPv4() string {
 				return
 			}
 			ip := net.ParseIP(ipStr)
-			if ip != nil && ip.To4() != nil && !isPrivateIP(ip) {
+			if ip != nil && accept(ip) {
 				select {
 				case resultCh <- ipStr:
 				default: // another goroutine already won
@@ -1739,82 +2390,104 @@ func getPublicIPv4() string {
 		}(svc)
 	}
 
-	// Return the first valid result or empty string on timeout.
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	// Return the first valid result, or give up once every service has failed
+	// or the budget runs out.
 	select {
 	case ip := <-resultCh:
 		return ip
+	case <-done:
 	case <-ctx.Done():
+	}
+
+	// A winner may have landed in the buffer just as we stopped waiting; `done`
+	// in particular closes only after every sender has returned.
+	select {
+	case ip := <-resultCh:
+		return ip
+	default:
 		return ""
 	}
+}
+
+// racePublicIP asks the HTTPS services first and only falls back to the
+// plaintext ones when every HTTPS service has failed.
+//
+// Racing HTTP against HTTPS and taking the first answer — what this used to do
+// — hands the result to whoever replies fastest, and an on-path party is
+// exactly the entity that can reply fastest to a plaintext request: it forges a
+// response to http://api.ipify.org from the first hop while the real HTTPS
+// services are still completing their TLS handshakes. The agent would then
+// report, and the dashboard would display, an attacker-chosen address. Trying
+// the authenticated services first means a forged plaintext reply can only be
+// used when no HTTPS service answered at all.
+func racePublicIP(httpsServices, httpServices []string, accept func(net.IP) bool) string {
+	deadline := time.Now().Add(publicIPTotalBudget)
+
+	if ip := raceIPEchoServices(httpsServices, publicIPHTTPSBudget, accept); ip != "" {
+		return ip
+	}
+
+	// Whatever is left of the overall budget goes to the plaintext fallback,
+	// with a floor so the phase is not pointless when the HTTPS phase used up
+	// nearly everything.
+	remaining := time.Until(deadline)
+	if remaining < publicIPFallbackMinBudget {
+		remaining = publicIPFallbackMinBudget
+	}
+	return raceIPEchoServices(httpServices, remaining, accept)
+}
+
+// isPublicIPv4 reports whether ip is a globally routable IPv4 address.
+func isPublicIPv4(ip net.IP) bool { return ip.To4() != nil && !isPrivateIP(ip) }
+
+// isPublicIPv6 reports whether ip is a globally routable IPv6 address.
+func isPublicIPv6(ip net.IP) bool { return ip.To4() == nil && !isPrivateIP(ip) }
+
+// getPublicIPv4 fetches the public IPv4 address from external APIs.
+// HTTPS services are raced first (first-wins); the plaintext services are only
+// consulted if all of them fail — see racePublicIP.
+func getPublicIPv4() string {
+	httpsServices := []string{
+		// Plain-text IP-echo services — most reliable and fast
+		"https://api4.my-ip.io/ip", // IPv4-forced endpoint
+		"https://api.ipify.org",
+		"https://icanhazip.com",
+		"https://ipinfo.io/ip", // ipinfo.io — accurate and widely available
+	}
+	httpServices := []string{
+		// Last resort only: an on-path party can forge any of these, so they
+		// run solely when every HTTPS service above has failed (useful behind
+		// TLS-stripping proxies and on networks that block 443 outright).
+		"http://api.ipify.org",
+		"http://icanhazip.com",
+		"http://ip.sb",
+		"http://myip.ipip.net", // China-friendly
+		"http://ip.3322.net",   // China-friendly
+		"http://ifconfig.me/ip",
+	}
+
+	return racePublicIP(httpsServices, httpServices, isPublicIPv4)
 }
 
 // getPublicIPv6 fetches the public IPv6 address from external APIs (parallel, first-wins).
 // Useful for NAT machines that have native IPv6 but no direct IPv4.
 func getPublicIPv6() string {
-	services := []string{
+	httpsServices := []string{
 		"https://api6.my-ip.io/ip", // IPv6-forced endpoint
 		"https://ipv6.icanhazip.com",
 		"https://v6.ident.me",
 	}
+	// No plaintext IPv6 echo services are configured. Any that are added later
+	// belong here, so they stay a fallback behind the HTTPS ones rather than
+	// racing them.
+	var httpServices []string
 
-	resultCh := make(chan string, len(services))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-
-	detectionClient := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout: 4 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout:   4 * time.Second,
-			ResponseHeaderTimeout: 4 * time.Second,
-			DisableKeepAlives:     true,
-		},
-	}
-
-	for _, svc := range services {
-		go func(url string) {
-			reqCtx, reqCancel := context.WithTimeout(ctx, 5*time.Second)
-			defer reqCancel()
-
-			req, err := http.NewRequestWithContext(reqCtx, "GET", url, nil)
-			if err != nil {
-				return
-			}
-			req.Header.Set("User-Agent", "PulseClient/1.0")
-
-			resp, err := detectionClient.Do(req)
-			if err != nil {
-				return
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				return
-			}
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return
-			}
-			ipStr := strings.TrimSpace(string(body))
-			ip := net.ParseIP(ipStr)
-			if ip != nil && ip.To4() == nil && !isPrivateIP(ip) { // must be IPv6
-				select {
-				case resultCh <- ipStr:
-				default:
-				}
-			}
-		}(svc)
-	}
-
-	select {
-	case ip := <-resultCh:
-		return ip
-	case <-ctx.Done():
-		return ""
-	}
+	return racePublicIP(httpsServices, httpServices, isPublicIPv6)
 }
 
 func getLocation() string {
@@ -2054,184 +2727,481 @@ func getMemoryUsage() float64 {
 	}
 
 	// Step 2 — /proc/meminfo.
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		if u, t, ok := resolveMemoryStats(); ok && t > 0 {
-			return clamp(float64(u) / float64(t) * 100.0)
-		}
-		return 0.0
-	}
-
-	// Parse /proc/meminfo
-	var memTotal, memAvailable, memFree, buffers, cached uint64
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-
-		key := strings.TrimSuffix(fields[0], ":")
-		value := fields[1]
-
-		switch key {
-		case "MemTotal":
-			fmt.Sscanf(value, "%d", &memTotal)
-		case "MemAvailable":
-			fmt.Sscanf(value, "%d", &memAvailable)
-		case "MemFree":
-			fmt.Sscanf(value, "%d", &memFree)
-		case "Buffers":
-			fmt.Sscanf(value, "%d", &buffers)
-		case "Cached":
-			fmt.Sscanf(value, "%d", &cached)
-		}
-	}
-
-	if memTotal == 0 {
-		// /proc/meminfo zeroed-out (lxcfs quirk) — use the cgroup + sysinfo
+	usedKB, totalKB, readable := procMeminfo()
+	if !readable || totalKB == 0 {
+		// unreadable, or zeroed out (lxcfs quirk) — use the cgroup + sysinfo
 		// resolver so the % bar in the UI still reflects real usage.
 		if u, t, ok := resolveMemoryStats(); ok && t > 0 {
 			return clamp(float64(u) / float64(t) * 100.0)
 		}
 		return 0.0
 	}
-
-	// Calculate used memory. Prefer MemAvailable (kernel 3.14+) which
-	// already accounts for reclaimable caches.
-	var memUsed uint64
-	if memAvailable > 0 {
-		memUsed = memTotal - memAvailable
-	} else {
-		memUsed = memTotal - memFree - buffers - cached
-	}
-
-	return clamp(float64(memUsed) / float64(memTotal) * 100.0)
+	return clamp(float64(usedKB) / float64(totalKB) * 100.0)
 }
 
-func getDiskUsage() float64 {
-	// Check cache — disk usage changes slowly; spawning df+awk every 3 s wastes CPU.
+// The memory counters and the ZFS module's ARC counters; whether this runs
+// in a container (tests replace all three).
+var (
+	procMeminfoPath  = "/proc/meminfo"
+	zfsARCStatsPath  = "/proc/spl/kstat/zfs/arcstats"
+	inLinuxContainer = isLinuxContainer
+)
+
+// zfsARCBytes is the ZFS ARC's size, 0 without ZFS.
+func zfsARCBytes() uint64 {
+	data, err := os.ReadFile(zfsARCStatsPath)
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 3 && f[0] == "size" {
+			v, _ := strconv.ParseUint(f[2], 10, 64)
+			return v
+		}
+	}
+	return 0
+}
+
+// procMeminfo reads /proc/meminfo: the memory in use and the total, in KiB
+// (readable is false when the file cannot be read; the total is 0 when it is
+// empty, an lxcfs quirk). In use is MemTotal − MemAvailable (kernel 3.14+),
+// else MemTotal − MemFree − Buffers − Cached. On a ZFS host the ARC, the
+// kernel's file cache for ZFS, gives memory back under pressure as the page
+// cache does but is not in MemAvailable, so a Proxmox or TrueNAS host looked
+// nearly full: it is not counted (Beszel does the same). Never inside a
+// container, whose figures are its own while the ARC is the host's.
+func procMeminfo() (usedKB, totalKB uint64, readable bool) {
+	data, err := os.ReadFile(procMeminfoPath)
+	if err != nil {
+		return 0, 0, false
+	}
+	var memTotal, memAvailable, memFree, buffers, cached uint64
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSuffix(fields[0], ":") {
+		case "MemTotal":
+			memTotal = v
+		case "MemAvailable":
+			memAvailable = v
+		case "MemFree":
+			memFree = v
+		case "Buffers":
+			buffers = v
+		case "Cached":
+			cached = v
+		}
+	}
+	if memTotal == 0 {
+		return 0, 0, true
+	}
+	var memUsed uint64
+	if memAvailable > 0 && memAvailable <= memTotal {
+		memUsed = memTotal - memAvailable
+	} else if free := memFree + buffers + cached; free < memTotal {
+		memUsed = memTotal - free
+	}
+	if arc := zfsARCBytes() / 1024; arc > 0 && arc < memUsed && !inLinuxContainer() {
+		memUsed -= arc
+	}
+	return memUsed, memTotal, true
+}
+
+// diskTotals is one reading of the local filesystems: the bytes in use, the
+// bytes still free for ordinary users (df's Avail) and their size (df's Size,
+// which also counts the blocks ext4 keeps for root, about 5 %).
+type diskTotals struct{ used, avail, size uint64 }
+
+// percent is df's Use%: used / (used + avail). It reads 100 % when nothing is
+// left to write; used / size read 95 % on a full ext4 disk.
+func (d diskTotals) percent() float64 {
+	if d.used+d.avail == 0 {
+		return 0
+	}
+	p := float64(d.used) / float64(d.used+d.avail) * 100.0
+	if p < 0 {
+		return 0
+	}
+	if p > 100 {
+		return 100
+	}
+	return p
+}
+
+// info is the "used / size" text, as df's Used and Size columns.
+func (d diskTotals) info() string {
+	if d.size == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s / %s", formatBytes(d.used), formatBytes(d.size))
+}
+
+func getDiskUsage() float64 { return readDiskTotals().percent() }
+
+func getDiskInfo() string { return readDiskTotals().info() }
+
+// readDiskTotals serves the cached reading; a reading older than
+// diskCacheTTL is refreshed in the background, so a slow or hung filesystem
+// never holds up a push (a df stuck on a mount used to delay one push in ten
+// by up to its timeout). Only the very first reading is waited for. One
+// refresh runs at a time.
+func readDiskTotals() diskTotals {
 	diskCacheMu.RLock()
-	if !diskUsageCacheTime.IsZero() && time.Since(diskUsageCacheTime) < diskCacheTTL {
-		v := diskUsageCache
-		diskCacheMu.RUnlock()
+	v, at := diskTotalsCache, diskTotalsCacheTime
+	diskCacheMu.RUnlock()
+	if !at.IsZero() && time.Since(at) < diskCacheTTL {
 		return v
 	}
-	diskCacheMu.RUnlock()
-
-	result := computeDiskUsage()
-
-	diskCacheMu.Lock()
-	diskUsageCache = result
-	diskUsageCacheTime = time.Now()
-	diskCacheMu.Unlock()
-
-	return result
+	if at.IsZero() {
+		diskRefreshMu.Lock()
+		defer diskRefreshMu.Unlock()
+		diskCacheMu.RLock()
+		v, at = diskTotalsCache, diskTotalsCacheTime
+		diskCacheMu.RUnlock()
+		if !at.IsZero() {
+			return v // read while we waited
+		}
+		return storeDiskTotals(diskTotalsReader())
+	}
+	if diskRefreshMu.TryLock() {
+		go func() {
+			defer diskRefreshMu.Unlock()
+			storeDiskTotals(diskTotalsReader())
+		}()
+	}
+	return v
 }
 
-func computeDiskUsage() float64 {
-	// Use gopsutil for cross-platform support
+// storeDiskTotals keeps a reading. A failed one (all zero) keeps the last
+// good value and is tried again after diskCacheTTL.
+func storeDiskTotals(t diskTotals) diskTotals {
+	diskCacheMu.Lock()
+	defer diskCacheMu.Unlock()
+	if t.size > 0 || t.used+t.avail > 0 || diskTotalsCacheTime.IsZero() {
+		diskTotalsCache = t
+	}
+	diskTotalsCacheTime = time.Now()
+	return diskTotalsCache
+}
+
+// computeDiskTotals reads the local filesystems. On Linux it adds what df
+// cannot show: whole ZFS pools (zvols included) and LVM thin pools, where a
+// Proxmox host keeps its guests' disks.
+func computeDiskTotals() diskTotals {
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		// Get all partitions and calculate weighted average
-		partitions, err := disk.Partitions(false)
-		if err == nil {
-			var totalSize, totalUsed uint64
-			seenBaseDisks := make(map[string]bool) // macOS: APFS deduplication
-			for _, partition := range partitions {
-				// Skip system reserved partitions on Windows
-				if runtime.GOOS == "windows" {
-					// Only include partitions with drive letters (C:, D:, etc.)
-					if len(partition.Mountpoint) >= 2 && partition.Mountpoint[1] == ':' {
-						usage, err := disk.Usage(partition.Mountpoint)
-						if err == nil && usage.Total > 0 {
-							totalSize += usage.Total
-							totalUsed += usage.Used
-						}
-					}
-				} else {
-					// macOS APFS: multiple volumes (System, Data, VM, Preboot…) share one
-					// physical container but each reports the full container capacity.
-					// Only count / and /Volumes/* and deduplicate by base disk (e.g. "disk3").
-					mp := partition.Mountpoint
-					if mp != "/" && !strings.HasPrefix(mp, "/Volumes/") {
-						continue
-					}
-					if !strings.HasPrefix(partition.Device, "/dev/disk") {
-						continue
-					}
-					baseDisk := macOSBaseDisk(partition.Device)
-					if seenBaseDisks[baseDisk] {
-						continue
-					}
-					seenBaseDisks[baseDisk] = true
-					usage, err := disk.Usage(mp)
-					if err == nil && usage.Total > 0 {
-						totalSize += usage.Total
-						totalUsed += usage.Used
-					}
-				}
-			}
-			if totalSize > 0 {
-				usage := (float64(totalUsed) / float64(totalSize)) * 100.0
-				if usage < 0 {
-					usage = 0
-				}
-				if usage > 100 {
-					usage = 100
-				}
-				return usage
-			}
-		}
-		return 0.0
+		return partitionDiskTotals()
 	}
+	// A container counts its own df rows only: lvs and zfs list there (a
+	// privileged container, /dev/zfs passed in, a delegated dataset) read the
+	// host's pools, which are not the container's disk.
+	var thin diskTotals
+	var thinVolumes map[string]bool
+	var zfsPools map[string]diskTotals
+	if !inLinuxContainer() {
+		thin, thinVolumes = lvmThinTotals()
+		zfsPools = zfsPoolTotals()
+	}
+	// Local filesystems only (-l): a network mount (NFS, CIFS, sshfs) is not
+	// this machine's disk, and a hung one would hold df. -P keeps a long
+	// device name on its row. BusyBox's df has no -l: then without it.
+	var devices diskTotals
+	var dfPools map[string]diskTotals
+	for _, args := range [][]string{{"-P", "-B1", "-T", "-l"}, {"-P", "-B1", "-T"}} {
+		began := time.Now()
+		out, err := runCommandOutput(probeCommandTimeout, "df", args...)
+		// df exits 1 when one mount cannot be read, after listing the others
+		if d, p := parseDfRows(string(out), thinVolumes, zfsPools != nil); d.used+d.avail > 0 || len(p) > 0 {
+			devices, dfPools = d, p
+			break
+		}
+		if err != nil && time.Since(began) >= probeCommandTimeout-500*time.Millisecond {
+			break // timed out: without -l it would stat more mounts, not fewer
+		}
+	}
+	if t := mergeDiskTotals(devices, dfPools, zfsPools, thin); t.used+t.avail > 0 {
+		return t
+	}
+	// No local block device or pool (a container's overlay root): the root
+	// filesystem alone.
+	if out, err := runCommandOutput(probeCommandTimeout, "df", "-P", "-k", "/"); err == nil || len(out) > 0 {
+		if t, ok := parseDfRoot(string(out)); ok {
+			return t
+		}
+	}
+	return diskTotals{}
+}
 
-	// Get disk usage percentage for LOCAL physical filesystems only (Linux)
-	// Only include /dev/* devices, exclude virtual/network filesystems, track unique devices
-	cmd := exec.Command("sh", "-c", `df -B1 -T 2>/dev/null | tail -n +2 | awk '
-		$1 ~ /^\/dev\// && 
-		$2 !~ /^(tmpfs|devtmpfs|squashfs|overlay|aufs|nfs|nfs4|cifs|smb|smbfs|fuse|sshfs|proc|sysfs|debugfs|securityfs|cgroup|cgroup2|pstore|bpf|tracefs|hugetlbfs|mqueue|configfs|fusectl|efivarfs|binfmt_misc|devpts|ramfs)$/ {
-			if (!seen[$1]++) {
-				total += $3
-				used += $4
-			}
-		}
-		END {
-			if (total > 0) printf "%.1f\n", (used/total)*100
-			else print "0"
-		}'`)
-	output, err := cmd.Output()
-	if err == nil {
-		outputStr := strings.TrimSpace(string(output))
-		if outputStr != "" && outputStr != "0" {
-			var usage float64
-			if _, err := fmt.Sscanf(outputStr, "%f", &usage); err == nil {
-				if usage < 0 {
-					usage = 0
-				}
-				if usage > 100 {
-					usage = 100
-				}
-				return usage
-			}
+// mergeDiskTotals adds up a reading: df's block devices, each ZFS pool once
+// (whole, from zfs list, where that could be read; else its df rows) and the
+// LVM thin pools.
+func mergeDiskTotals(devices diskTotals, dfPools, zfsPools map[string]diskTotals, thin diskTotals) diskTotals {
+	t := devices
+	for name, p := range dfPools {
+		if _, whole := zfsPools[name]; !whole {
+			t.add(p)
 		}
 	}
+	for _, p := range zfsPools {
+		t.add(p)
+	}
+	t.add(thin)
+	return t
+}
 
-	// Fallback: use df -h for root partition only
-	cmd = exec.Command("df", "-h", "/")
-	output, err = cmd.Output()
-	if err == nil {
-		lines := strings.Split(string(output), "\n")
-		if len(lines) > 1 {
-			fields := strings.Fields(lines[1])
-			if len(fields) >= 5 {
-				var used float64
-				if _, err := fmt.Sscanf(fields[4], "%f%%", &used); err == nil {
-					return used
-				}
+// dfSkippedTypes are filesystems that are not a disk of this machine, or
+// that another row already counts.
+var dfSkippedTypes = map[string]bool{
+	"tmpfs": true, "devtmpfs": true, "squashfs": true, "overlay": true, "aufs": true,
+	"nfs": true, "nfs4": true, "cifs": true, "smb": true, "smbfs": true, "smb3": true,
+	"fuse": true, "sshfs": true, "fuse.sshfs": true,
+	"proc": true, "sysfs": true, "debugfs": true, "securityfs": true, "cgroup": true, "cgroup2": true,
+	"pstore": true, "bpf": true, "tracefs": true, "hugetlbfs": true, "mqueue": true, "configfs": true,
+	"fusectl": true, "efivarfs": true, "binfmt_misc": true, "devpts": true, "ramfs": true,
+}
+
+// parseDfRows reads `df -P -B1 -T` rows: every local block device (/dev/...)
+// once, however many places it is mounted (btrfs subvolumes, bind mounts),
+// except those in skip (thin volumes, counted with their pool), and every
+// ZFS pool once. A pool's datasets each show the pool's free space, so a
+// pool counts its datasets' used bytes plus that free space once; their
+// names are not /dev paths, so a ZFS root used to be left out entirely (a
+// host showed only its 512 MB EFI partition). With zvolsInPools (the pools
+// are counted whole, from zfs list) a mounted zvol (/dev/zd16) is left out:
+// its pool's USED already holds it.
+func parseDfRows(out string, skip map[string]bool, zvolsInPools bool) (devices diskTotals, pools map[string]diskTotals) {
+	seen := make(map[string]bool)
+	pools = make(map[string]diskTotals)
+	for i, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if i == 0 || len(f) < 6 {
+			continue // the header, or not a row
+		}
+		dev, typ := f[0], f[1]
+		size, err1 := strconv.ParseUint(f[2], 10, 64)
+		used, err2 := strconv.ParseUint(f[3], 10, 64)
+		avail, err3 := strconv.ParseUint(f[4], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil {
+			continue
+		}
+		if typ == "zfs" {
+			name := dev
+			if j := strings.IndexByte(dev, '/'); j > 0 {
+				name = dev[:j]
 			}
+			p := pools[name]
+			p.used += used
+			if avail > p.avail {
+				p.avail = avail
+			}
+			pools[name] = p
+			continue
+		}
+		if !strings.HasPrefix(dev, "/dev/") || dfSkippedTypes[typ] || seen[dev] || skip[dev] {
+			continue
+		}
+		if zvolsInPools && (strings.HasPrefix(dev, "/dev/zd") || strings.HasPrefix(dev, "/dev/zvol/")) {
+			continue
+		}
+		seen[dev] = true
+		devices.used += used
+		devices.avail += avail
+		devices.size += size
+	}
+	for name, p := range pools {
+		p.size = p.used + p.avail
+		pools[name] = p
+	}
+	return devices, pools
+}
+
+// parseDfTotals adds up a df listing: its devices and its pools.
+func parseDfTotals(out string) (diskTotals, bool) {
+	t, pools := parseDfRows(out, nil, false)
+	for _, p := range pools {
+		t.add(p)
+	}
+	return t, t.used+t.avail > 0
+}
+
+// add counts another reading in.
+func (d *diskTotals) add(o diskTotals) {
+	d.used += o.used
+	d.avail += o.avail
+	d.size += o.size
+}
+
+// zfsPoolTotals reads every imported ZFS pool whole: what it holds (USED:
+// its datasets, the zvols that hold a Proxmox host's VM disks, snapshots)
+// and what is still free for data (AVAIL), on df's basis. df lists mounted
+// datasets only, so zvols were left out: a Proxmox host whose VMs filled its
+// pool read a few percent. Nil without the zfs tool or a pool: then the df
+// rows count. A container does not ask (see computeDiskTotals).
+func zfsPoolTotals() map[string]diskTotals {
+	out, err := runCommandOutput(probeCommandTimeout, "zfs", "list", "-H", "-p", "-d", "0", "-o", "name,used,avail")
+	if err != nil && len(out) == 0 {
+		return nil
+	}
+	return parseZFSList(string(out))
+}
+
+// parseZFSList reads `zfs list -H -p -d 0 -o name,used,avail`: one row per
+// pool (its root dataset).
+func parseZFSList(out string) map[string]diskTotals {
+	pools := make(map[string]diskTotals)
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 || strings.Contains(f[0], "/") {
+			continue
+		}
+		used, err1 := strconv.ParseUint(f[1], 10, 64)
+		avail, err2 := strconv.ParseUint(f[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		pools[f[0]] = diskTotals{used: used, avail: avail, size: used + avail}
+	}
+	if len(pools) == 0 {
+		return nil
+	}
+	return pools
+}
+
+// lvmThinTotals reads the LVM thin pools: their size and how much of it
+// holds data. A default Proxmox install keeps its guests' disks in one
+// (local-lvm, the pool pve/data) and df shows only the root volume beside
+// it, so a host whose VMs filled the pool read as nearly empty. It also
+// names the thin volumes, so one mounted here is not counted again on top of
+// its pool.
+func lvmThinTotals() (diskTotals, map[string]bool) {
+	out, err := runCommandOutput(probeCommandTimeout, "lvs", "--noheadings", "--nosuffix", "--units", "b", "--separator", "|", "-o", "vg_name,lv_name,lv_attr,lv_size,data_percent")
+	if err != nil && len(out) == 0 {
+		return diskTotals{}, nil
+	}
+	return parseLVMThin(string(out))
+}
+
+// parseLVMThin reads `lvs --noheadings --nosuffix --units b --separator |
+// -o vg_name,lv_name,lv_attr,lv_size,data_percent`. A thin pool's attributes
+// start with "t", a thin volume's with "V".
+func parseLVMThin(out string) (diskTotals, map[string]bool) {
+	var t diskTotals
+	volumes := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Split(strings.TrimSpace(line), "|")
+		if len(f) != 5 || f[0] == "" || f[1] == "" || f[2] == "" {
+			continue
+		}
+		vg, lv, attr := f[0], f[1], f[2]
+		switch attr[0] {
+		case 't':
+			size, err1 := strconv.ParseFloat(f[3], 64)
+			pct, err2 := strconv.ParseFloat(strings.Replace(f[4], ",", ".", 1), 64)
+			if err1 != nil || err2 != nil || size <= 0 {
+				continue
+			}
+			pct = math.Max(0, math.Min(100, pct))
+			used := uint64(size * pct / 100)
+			t.used += used
+			t.avail += uint64(size) - used
+			t.size += uint64(size)
+		case 'V':
+			// df names it by its device-mapper node: dashes in the volume
+			// group and volume names are doubled there.
+			volumes["/dev/mapper/"+strings.ReplaceAll(vg, "-", "--")+"-"+strings.ReplaceAll(lv, "-", "--")] = true
+			volumes["/dev/"+vg+"/"+lv] = true
 		}
 	}
-	return 0.0
+	return t, volumes
+}
+
+// parseDfRoot reads `df -P -k /`: the root filesystem, in KiB.
+func parseDfRoot(out string) (diskTotals, bool) {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 2 {
+		return diskTotals{}, false
+	}
+	f := strings.Fields(lines[len(lines)-1])
+	if len(f) < 4 {
+		return diskTotals{}, false
+	}
+	size, err1 := strconv.ParseUint(f[1], 10, 64)
+	used, err2 := strconv.ParseUint(f[2], 10, 64)
+	avail, err3 := strconv.ParseUint(f[3], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || used+avail == 0 {
+		return diskTotals{}, false
+	}
+	return diskTotals{used: used * 1024, avail: avail * 1024, size: size * 1024}, true
+}
+
+// partitionDiskTotals: Windows drive letters; on macOS / and /Volumes/*, one
+// volume per APFS container. An APFS volume reports its container's size and
+// free space but only its own use (the sealed system volume: ~10 GiB), so a
+// container's use is its size less what is free in it.
+func partitionDiskTotals() diskTotals {
+	partitions, err := disk.Partitions(false)
+	// On Windows a drive that cannot be read (a locked BitLocker volume, a
+	// dead share, a RAW partition with a letter) comes back as a warning
+	// next to the list of all the others: discarding the list showed 0 for
+	// the whole machine.
+	if err != nil && len(partitions) == 0 {
+		return diskTotals{}
+	}
+	if runtime.GOOS == "windows" {
+		return windowsDriveTotals(partitions, disk.Usage, localFixedDrive)
+	}
+	var t diskTotals
+	seenBaseDisks := make(map[string]bool) // macOS: APFS deduplication
+	for _, partition := range partitions {
+		mp := partition.Mountpoint
+		if mp != "/" && !strings.HasPrefix(mp, "/Volumes/") {
+			continue
+		}
+		if !strings.HasPrefix(partition.Device, "/dev/disk") {
+			continue
+		}
+		baseDisk := macOSBaseDisk(partition.Device)
+		if seenBaseDisks[baseDisk] {
+			continue
+		}
+		seenBaseDisks[baseDisk] = true
+		usage, err := disk.Usage(mp)
+		if err != nil || usage.Total == 0 || usage.Free > usage.Total {
+			continue
+		}
+		t.used += usage.Total - usage.Free
+		t.avail += usage.Free
+		t.size += usage.Total
+	}
+	return t
+}
+
+// windowsDriveTotals adds up the drive letters (C:, D:…) on the machine's own
+// disks; one that cannot be read is left out, not the whole reading.
+func windowsDriveTotals(partitions []disk.PartitionStat, usageOf func(string) (*disk.UsageStat, error), fixed func(string) bool) diskTotals {
+	var t diskTotals
+	seen := make(map[string]bool)
+	for _, partition := range partitions {
+		mp := strings.ToUpper(partition.Mountpoint)
+		if len(mp) != 2 || mp[1] != ':' || seen[mp] || !fixed(mp) {
+			continue
+		}
+		seen[mp] = true
+		usage, err := usageOf(mp)
+		if err != nil || usage == nil || usage.Total == 0 {
+			continue
+		}
+		t.used += usage.Used
+		t.avail += usage.Free
+		t.size += usage.Total
+	}
+	return t
 }
 
 // Get system uptime from /proc/uptime (system uptime, not process uptime)
@@ -2291,150 +3261,186 @@ type netInterfaceStats struct {
 	TxBytes uint64
 }
 
+// virtualInterfacePrefixes name interfaces whose traffic is already counted
+// on a real one: container and VM bridges and their veth/tap ends, bonds
+// (the sum of their member NICs), tunnels and overlay networks (their packets
+// cross the uplink as well), Proxmox's firewall bridges and ifb shaping
+// mirrors. Summing them counted a container's download three times (veth,
+// docker0, eth0) and made the totals drop when a container stopped. Used when
+// no interface is backed by a device (see countedInterfaces).
+var virtualInterfacePrefixes = []string{
+	"lo", "docker", "br-", "veth", "virbr", "vmbr", "vmnet", "vnet", "lxcbr", "tap", "tun",
+	"wg", "tailscale", "zt", "kube", "cni", "flannel", "cali", "cilium", "vxlan", "ifb",
+	"bond", "team", "fwbr", "fwpr", "fwln", "podman", "lxdbr", "incusbr", "macvtap", "dummy",
+}
+
+func isVirtualInterface(name string) bool {
+	name = strings.ToLower(name)
+	for _, p := range virtualInterfacePrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// otherVirtualInterfacePrefixes: the same idea on macOS (VPN utun, AirDrop
+// awdl/llw, bridges, 6to4 tunnels) and Windows (loopback, Hyper-V's
+// vEthernet switches over a physical NIC, ISATAP and Teredo tunnels). Names
+// are compared in lower case; macOS's loopback (lo0) is matched on its own,
+// as "lo" would also take Windows' "Local Area Connection".
+var otherVirtualInterfacePrefixes = []string{
+	"utun", "awdl", "llw", "bridge", "gif", "stf", "anpi",
+	"loopback", "vethernet", "isatap", "teredo",
+}
+
+func isOtherVirtualInterface(name string) bool {
+	name = strings.ToLower(name)
+	if rest, ok := strings.CutPrefix(name, "lo"); ok && (rest == "" || (rest[0] >= '0' && rest[0] <= '9')) {
+		return true
+	}
+	for _, p := range otherVirtualInterfacePrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// Where Linux lists network interfaces and their counters (tests point them
+// at fixtures).
+var (
+	sysClassNetDir = "/sys/class/net"
+	procNetDevPath = "/proc/net/dev"
+)
+
+// countedInterfaces picks the Linux interfaces whose traffic is the
+// machine's. An interface backed by a device — a physical NIC, or a VM's
+// virtio, Xen, Hyper-V or ENA NIC — has a "device" link in sysfs; bridges,
+// bonds, VLANs, veth and tap pairs, tunnels and the other software
+// interfaces have none, and their packets cross a device-backed NIC anyway.
+// A container or OpenVZ guest sees no device at all: there the names decide.
+func countedInterfaces(names []string) map[string]bool {
+	counted := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name == "lo" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(sysClassNetDir, name, "device")); err == nil {
+			counted[name] = true
+		}
+	}
+	if len(counted) > 0 {
+		return counted
+	}
+	for _, name := range names {
+		if !isVirtualInterface(name) {
+			counted[name] = true
+		}
+	}
+	return counted
+}
+
+// counterDelta is what a byte counter added since its last reading. A
+// counter that went back was reset (the interface came back) or wrapped
+// (32-bit counters): what it holds now is what it counted since.
+func counterDelta(prev, cur uint64) uint64 {
+	if cur >= prev {
+		return cur - prev
+	}
+	return cur
+}
+
+// netRates turns two readings into MB/s, interface by interface: an
+// interface that appeared counts from its next reading, one that went away
+// stops counting. The difference of the summed counters used to drop the
+// whole reading to zero when one interface went away (a PPP link that
+// reconnected) while traffic kept flowing on the others.
+func netRates(prev, cur map[string]netInterfaceStats, elapsed float64) (inMBps, outMBps float64) {
+	if prev == nil || elapsed <= 0 {
+		return 0, 0
+	}
+	var rx, tx uint64
+	for name, c := range cur {
+		p, ok := prev[name]
+		if !ok {
+			continue
+		}
+		rx += counterDelta(p.RxBytes, c.RxBytes)
+		tx += counterDelta(p.TxBytes, c.TxBytes)
+	}
+	return float64(rx) / elapsed / (1024 * 1024), float64(tx) / elapsed / (1024 * 1024)
+}
+
+// readLinuxInterfaces reads /proc/net/dev: each interface's received and
+// sent bytes.
+func readLinuxInterfaces() (map[string]netInterfaceStats, bool) {
+	data, err := os.ReadFile(procNetDevPath)
+	if err != nil {
+		return nil, false
+	}
+	all := make(map[string]netInterfaceStats)
+	for _, line := range strings.Split(string(data), "\n") {
+		// "  eth0: 123456 0 0 ..." — interface: rx_bytes rx_packets ... tx_bytes ...
+		name, rest, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 16 {
+			continue
+		}
+		rxBytes, err1 := strconv.ParseUint(fields[0], 10, 64)
+		txBytes, err2 := strconv.ParseUint(fields[8], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		all[strings.TrimSpace(name)] = netInterfaceStats{RxBytes: rxBytes, TxBytes: txBytes}
+	}
+	return all, true
+}
+
+// getNetworkStats: the machine's download and upload since the last call
+// (MB/s, 1024-based), and its interfaces' byte counters since boot.
 func getNetworkStats() (inMBps, outMBps float64, totalRxBytes, totalTxBytes uint64) {
 	netStatsMutex.Lock()
 	defer netStatsMutex.Unlock()
 
-	// Use gopsutil for cross-platform support
+	currentStats := make(map[string]netInterfaceStats)
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		// Get network I/O statistics
 		ioStats, err := netutil.IOCounters(true)
 		if err != nil {
-			return 0.0, 0.0, 0, 0
+			return 0, 0, 0, 0
 		}
-
-		// Sum up all interfaces (excluding loopback)
 		for _, stat := range ioStats {
-			if stat.Name != "lo" && !strings.HasPrefix(stat.Name, "Loopback") {
-				totalRxBytes += stat.BytesRecv
-				totalTxBytes += stat.BytesSent
+			if isOtherVirtualInterface(stat.Name) {
+				continue
 			}
+			currentStats[stat.Name] = netInterfaceStats{RxBytes: stat.BytesRecv, TxBytes: stat.BytesSent}
 		}
-
-		now := time.Now()
-
-		// Calculate rate if we have previous stats
-		if lastNetStats != nil && !lastNetStatsTime.IsZero() {
-			elapsed := now.Sub(lastNetStatsTime).Seconds()
-			if elapsed > 0 {
-				var prevRxBytes, prevTxBytes uint64
-				for _, stats := range lastNetStats {
-					prevRxBytes += stats.RxBytes
-					prevTxBytes += stats.TxBytes
-				}
-
-				rxDiff := float64(totalRxBytes) - float64(prevRxBytes)
-				txDiff := float64(totalTxBytes) - float64(prevTxBytes)
-
-				// Handle counter wrap-around
-				if rxDiff < 0 {
-					rxDiff = float64(totalRxBytes)
-				}
-				if txDiff < 0 {
-					txDiff = float64(totalTxBytes)
-				}
-
-				inMBps = (rxDiff / elapsed) / (1024 * 1024)
-				outMBps = (txDiff / elapsed) / (1024 * 1024)
-			}
+	} else {
+		all, ok := readLinuxInterfaces()
+		if !ok {
+			return 0, 0, 0, 0
 		}
-
-		// Update last stats (convert to our format)
-		currentStats := make(map[string]netInterfaceStats)
-		for _, stat := range ioStats {
-			if stat.Name != "lo" && !strings.HasPrefix(stat.Name, "Loopback") {
-				currentStats[stat.Name] = netInterfaceStats{
-					RxBytes: stat.BytesRecv,
-					TxBytes: stat.BytesSent,
-				}
-			}
+		names := make([]string, 0, len(all))
+		for name := range all {
+			names = append(names, name)
 		}
-		lastNetStats = currentStats
-		lastNetStatsTime = now
-
-		return inMBps, outMBps, totalRxBytes, totalTxBytes
-	}
-
-	// Read current network stats from /proc/net/dev (Linux)
-	currentStats := make(map[string]netInterfaceStats)
-	data, err := os.ReadFile("/proc/net/dev")
-	if err != nil {
-		return 0.0, 0.0, 0, 0
-	}
-
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		// Skip header lines
-		if !strings.Contains(line, ":") {
-			continue
-		}
-
-		// Parse line: "eth0: 123456 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
-		// Format: interface: rx_bytes rx_packets ... tx_bytes tx_packets ...
-		parts := strings.Split(line, ":")
-		if len(parts) != 2 {
-			continue
-		}
-
-		interfaceName := strings.TrimSpace(parts[0])
-		// Skip loopback interface
-		if interfaceName == "lo" {
-			continue
-		}
-
-		fields := strings.Fields(parts[1])
-		if len(fields) < 16 {
-			continue
-		}
-
-		// Use strconv.ParseUint for faster integer parsing (avoids fmt.Sscanf overhead)
-		rxBytes, _ := strconv.ParseUint(fields[0], 10, 64) // Receive bytes
-		txBytes, _ := strconv.ParseUint(fields[8], 10, 64) // Transmit bytes
-
-		currentStats[interfaceName] = netInterfaceStats{
-			RxBytes: rxBytes,
-			TxBytes: txBytes,
+		for name := range countedInterfaces(names) {
+			currentStats[name] = all[name]
 		}
 	}
 
-	// Calculate total bytes across all interfaces
-	// Note: totalRxBytes and totalTxBytes are already declared as named return values
 	for _, stats := range currentStats {
 		totalRxBytes += stats.RxBytes
 		totalTxBytes += stats.TxBytes
 	}
 
 	now := time.Now()
-
-	// If we have previous stats, calculate rate
 	if lastNetStats != nil && !lastNetStatsTime.IsZero() {
-		elapsed := now.Sub(lastNetStatsTime).Seconds()
-		if elapsed > 0 {
-			// Calculate previous total
-			var prevRxBytes, prevTxBytes uint64
-			for _, stats := range lastNetStats {
-				prevRxBytes += stats.RxBytes
-				prevTxBytes += stats.TxBytes
-			}
-
-			// Calculate rate (bytes per second to MB per second)
-			rxDiff := float64(totalRxBytes) - float64(prevRxBytes)
-			txDiff := float64(totalTxBytes) - float64(prevTxBytes)
-
-			// Handle counter wrap-around (uint64 can wrap)
-			if rxDiff < 0 {
-				rxDiff = float64(totalRxBytes) // Assume wrap-around, use current value
-			}
-			if txDiff < 0 {
-				txDiff = float64(totalTxBytes) // Assume wrap-around, use current value
-			}
-
-			inMBps = (rxDiff / elapsed) / (1024 * 1024)  // Convert bytes/s to MB/s
-			outMBps = (txDiff / elapsed) / (1024 * 1024) // Convert bytes/s to MB/s
-		}
+		inMBps, outMBps = netRates(lastNetStats, currentStats, now.Sub(lastNetStatsTime).Seconds())
 	}
-
-	// Update last stats
 	lastNetStats = currentStats
 	lastNetStatsTime = now
 
@@ -2696,35 +3702,28 @@ func getCgroupCPUUsage() (float64, bool) {
 // looks used but can be evicted on demand". Subtracting this from
 // memory.current yields the container's working-set size — the same
 // number reported by `kubectl top`, Docker's stats, and (approximately)
-// the "used" column of `free -h` on bare metal.
-//
-// The fields we look at:
-//   - inactive_file      — clean page-cache that can be dropped
-//   - slab_reclaimable   — dcache / inode cache reclaimed on pressure
-//
-// Both exist in cgroup v2 stat; cgroup v1 has the same fields, optionally
-// prefixed with "total_" in hierarchical accounting. Reading them
-// independently lets us tolerate one being absent (older kernels).
+// the "used" column of `free -h` on bare metal. What counts is
+// memoryStatReclaimable's.
 func cgroupMemoryReclaimable(statPath string) uint64 {
 	data, err := os.ReadFile(statPath)
 	if err != nil {
 		return 0
 	}
-	// cgroup v1 hierarchical accounting exposes BOTH the per-cgroup field
-	// ("inactive_file") AND the recursive hierarchy sum ("total_inactive_file").
-	// In a leaf cgroup (every container) they are identical, so a naive
-	// sum double-counts and subtracts ~2× from the "used" figure.
-	//
-	// Prefer the hierarchical (total_*) value when present — it already
-	// covers the current cgroup and any future descendants, matching the
-	// kernel's MemAvailable definition. Fall back to the plain name only
-	// when the total_* variant isn't in the file (older cgroup v1 kernels
-	// without hierarchical accounting, or cgroup v2 which uses the plain
-	// names only).
-	var inactiveFile, totalInactiveFile uint64
-	var slabReclaim, totalSlabReclaim uint64
-	var haveInactiveTotal, haveSlabTotal bool
-	for _, line := range strings.Split(string(data), "\n") {
+	return memoryStatReclaimable(string(data))
+}
+
+// memoryStatReclaimable reads a cgroup's memory.stat: the page cache it can
+// give back — all of it, less shmem/tmpfs, which the cache counts but cannot
+// drop — plus reclaimable slab. Only the inactive part of the cache used to
+// count, so reading a 250 MiB file in a 512 MiB container took its memory
+// from 4 % to 53 % although its processes used 20 MiB (the host path, and
+// `free` in an LXC guest, count all of the cache as available). Beszel takes
+// the cache less shmem too. Keys: cgroup v2 "file" and "shmem"; v1 "cache"
+// and "shmem", or their hierarchical "total_" sums when present (in a leaf
+// cgroup, every container, the two are the same: never add both).
+func memoryStatReclaimable(stat string) uint64 {
+	vals := make(map[string]uint64)
+	for _, line := range strings.Split(stat, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
@@ -2733,31 +3732,35 @@ func cgroupMemoryReclaimable(statPath string) uint64 {
 		if err != nil {
 			continue
 		}
-		switch fields[0] {
-		case "inactive_file":
-			inactiveFile = v
-		case "total_inactive_file":
-			totalInactiveFile = v
-			haveInactiveTotal = true
-		case "slab_reclaimable":
-			slabReclaim = v
-		case "total_slab_reclaimable":
-			totalSlabReclaim = v
-			haveSlabTotal = true
+		vals[fields[0]] = v
+	}
+	pick := func(keys ...string) (uint64, bool) {
+		for _, k := range keys {
+			if v, ok := vals[k]; ok {
+				return v, true
+			}
 		}
+		return 0, false
+	}
+	var cache, shmem uint64
+	var haveCache bool
+	if v, ok := vals["file"]; ok { // v2
+		cache, shmem, haveCache = v, vals["shmem"], true
+	} else if v, ok := vals["total_cache"]; ok { // v1, hierarchical
+		cache, shmem, haveCache = v, vals["total_shmem"], true
+	} else if v, ok := vals["cache"]; ok { // v1
+		cache, shmem, haveCache = v, vals["shmem"], true
 	}
 	var reclaimable uint64
-	if haveInactiveTotal {
-		reclaimable += totalInactiveFile
+	if haveCache {
+		if cache > shmem {
+			reclaimable = cache - shmem
+		}
 	} else {
-		reclaimable += inactiveFile
+		reclaimable, _ = pick("total_inactive_file", "inactive_file")
 	}
-	if haveSlabTotal {
-		reclaimable += totalSlabReclaim
-	} else {
-		reclaimable += slabReclaim
-	}
-	return reclaimable
+	slab, _ := pick("total_slab_reclaimable", "slab_reclaimable")
+	return reclaimable + slab
 }
 
 func getCgroupMemoryStats() (used, total uint64, ok bool) {
@@ -3290,18 +4293,50 @@ func getCgroupSwapStats() (used, total uint64, ok bool) {
 //     systemd-nspawn sets "systemd-nspawn", etc.).
 //   - /proc/1/cgroup or /proc/self/cgroup mentions a known container
 //     namespace path fragment.
+//   - systemd's own record of the container it runs in (/run/systemd/container,
+//     or container= in PID 1's environment): what systemd-detect-virt reads.
+//     LXC on Proxmox 7+ (cgroup v2, a cgroup namespace of its own) shows no
+//     container path in /proc/1/cgroup, and a service does not inherit PID
+//     1's $container, so without these an LXC guest read as a host.
+//
+// The answer cannot change while the agent runs: it is read once.
 func isLinuxContainer() bool {
+	containerOnce.Do(func() { containerSeen = detectLinuxContainer() })
+	return containerSeen
+}
+
+var (
+	containerOnce sync.Once
+	containerSeen bool
+	// Where the signs are (tests point them at fixtures).
+	dockerEnvPath        = "/.dockerenv"
+	systemdContainerPath = "/run/systemd/container"
+	pid1EnvironPath      = "/proc/1/environ"
+	cgroupPaths          = []string{"/proc/1/cgroup", "/proc/self/cgroup"}
+)
+
+func detectLinuxContainer() bool {
 	if runtime.GOOS != "linux" {
 		return false
 	}
-	if _, err := os.Stat("/.dockerenv"); err == nil {
+	if _, err := os.Stat(dockerEnvPath); err == nil {
 		return true
 	}
 	if v := os.Getenv("container"); v != "" {
 		return true
 	}
+	if b, err := os.ReadFile(systemdContainerPath); err == nil && strings.TrimSpace(string(b)) != "" {
+		return true
+	}
+	if b, err := os.ReadFile(pid1EnvironPath); err == nil {
+		for _, kv := range strings.Split(string(b), "\x00") {
+			if strings.HasPrefix(kv, "container=") && len(kv) > len("container=") {
+				return true
+			}
+		}
+	}
 	containerHints := []string{"/docker", "/lxc", "lxc.payload", "/kubepods", "/containerd", "/podman", "libpod"}
-	for _, p := range []string{"/proc/1/cgroup", "/proc/self/cgroup"} {
+	for _, p := range cgroupPaths {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -3335,8 +4370,7 @@ func getCPUModel() string {
 		// Windows: Use native WMI command as primary method (faster and more reliable)
 
 		// Step 1: Get CPU model name
-		cmd := exec.Command("wmic", "cpu", "get", "Name", "/format:list")
-		output, err := cmd.Output()
+		output, err := runCommandOutput(slowProbeCommandTimeout, "wmic", "cpu", "get", "Name", "/format:list")
 
 		if err == nil && len(output) > 0 {
 			lines := strings.Split(string(output), "\n")
@@ -3353,8 +4387,7 @@ func getCPUModel() string {
 		}
 
 		// Step 2: Get SYSTEM total logical processors (not per-CPU)
-		cmd = exec.Command("wmic", "computersystem", "get", "NumberOfLogicalProcessors", "/format:list")
-		output, err = cmd.Output()
+		output, err = runCommandOutput(slowProbeCommandTimeout, "wmic", "computersystem", "get", "NumberOfLogicalProcessors", "/format:list")
 
 		if err == nil && len(output) > 0 {
 			lines := strings.Split(string(output), "\n")
@@ -3408,14 +4441,14 @@ func getCPUModel() string {
 		}
 	} else if runtime.GOOS == "darwin" {
 		// Intel Mac: machdep.cpu.brand_string is the most reliable source
-		if out, err := exec.Command("sysctl", "-n", "machdep.cpu.brand_string").Output(); err == nil {
+		if out, err := runCommandOutput(probeCommandTimeout, "sysctl", "-n", "machdep.cpu.brand_string"); err == nil {
 			model = strings.TrimSpace(string(out))
 		}
 		// Apple Silicon: machdep.cpu.brand_string does not exist; use system_profiler.
 		// Result is cached for 5 min so the ~0.5 s latency is only paid once.
 		if model == "" {
-			if out, err := exec.Command("sh", "-c",
-				`system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/^ *Chip:/{print $2; exit}'`).Output(); err == nil {
+			if out, err := runCommandOutput(slowProbeCommandTimeout, "sh", "-c",
+				`system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/^ *Chip:/{print $2; exit}'`); err == nil {
 				if s := strings.TrimSpace(string(out)); s != "" {
 					model = s
 				}
@@ -3440,7 +4473,7 @@ func getCPUModel() string {
 			coreCount = count
 		}
 		if coreCount == 0 {
-			if out, err := exec.Command("sysctl", "-n", "hw.logicalcpu").Output(); err == nil {
+			if out, err := runCommandOutput(probeCommandTimeout, "sysctl", "-n", "hw.logicalcpu"); err == nil {
 				fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &coreCount)
 			}
 		}
@@ -3496,7 +4529,7 @@ func getCPUModel() string {
 		//      chip so far (M1/M2/M3/M4 families). This gives the user a
 		//      useful nominal-GHz reading even on Apple Silicon.
 		if speed == "" && runtime.GOOS == "darwin" {
-			if out, err := exec.Command("sysctl", "-n", "hw.cpufrequency_max").Output(); err == nil {
+			if out, err := runCommandOutput(probeCommandTimeout, "sysctl", "-n", "hw.cpufrequency_max"); err == nil {
 				var hz uint64
 				if _, se := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &hz); se == nil && hz > 0 {
 					speed = fmt.Sprintf("%.2f", float64(hz)/1e9)
@@ -3573,15 +4606,13 @@ func getCPUModel() string {
 	//      still produces a non-empty string. An empty cpu_model used to
 	//      cascade in the frontend and suppress Traffic/Total rows, so the
 	//      most important invariant here is: on Linux, NEVER return "".
-	cmd := exec.Command("sh", "-c", "grep -m1 'model name' /proc/cpuinfo | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-	output, err := cmd.Output()
+	output, err := runCommandOutput(probeCommandTimeout, "sh", "-c", "grep -m1 'model name' /proc/cpuinfo | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 	if err == nil {
 		model = strings.TrimSpace(string(output))
 	}
 
 	if model == "" {
-		cmd = exec.Command("sh", "-c", "lscpu | grep 'Model name' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-		output, err = cmd.Output()
+		output, err = runCommandOutput(slowProbeCommandTimeout, "sh", "-c", "lscpu | grep 'Model name' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 		if err == nil {
 			model = strings.TrimSpace(string(output))
 		}
@@ -3685,7 +4716,7 @@ func getCPUModel() string {
 	// "aarch64 CPU @ 1 Core" instead of a bare "CPU 1 Core".
 	if model == "" {
 		arch := ""
-		if out, err := exec.Command("uname", "-m").Output(); err == nil {
+		if out, err := runCommandOutput(probeCommandTimeout, "uname", "-m"); err == nil {
 			arch = strings.TrimSpace(string(out))
 		}
 		if arch == "" {
@@ -3748,8 +4779,7 @@ func getCPUModel() string {
 		}
 
 		if speedLinux == "" {
-			cmd = exec.Command("sh", "-c", "lscpu | grep 'CPU max MHz' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-			output, err = cmd.Output()
+			output, err = runCommandOutput(slowProbeCommandTimeout, "sh", "-c", "lscpu | grep 'CPU max MHz' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 			if err == nil {
 				var mhz float64
 				if _, err := fmt.Sscanf(strings.TrimSpace(string(output)), "%f", &mhz); err == nil && mhz > 0 {
@@ -3760,8 +4790,7 @@ func getCPUModel() string {
 
 		// No cpufreq at all (most VMs): the nominal clock is all there is.
 		if speedLinux == "" {
-			cmd = exec.Command("sh", "-c", "grep -m1 'cpu MHz' /proc/cpuinfo | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-			output, err = cmd.Output()
+			output, err = runCommandOutput(probeCommandTimeout, "sh", "-c", "grep -m1 'cpu MHz' /proc/cpuinfo | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 			if err == nil {
 				var mhz float64
 				if _, err := fmt.Sscanf(strings.TrimSpace(string(output)), "%f", &mhz); err == nil && mhz > 0 {
@@ -3784,16 +4813,14 @@ func getCPUModel() string {
 	// Get physical cores and virtual cores from lscpu (note: inside an LXC
 	// container without lxcfs, lscpu reflects the HOST, not the container —
 	// we correct for that below using the cgroup limit).
-	cmd = exec.Command("sh", "-c", "lscpu | grep '^Core(s) per socket:' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-	output, err = cmd.Output()
+	output, err = runCommandOutput(slowProbeCommandTimeout, "sh", "-c", "lscpu | grep '^Core(s) per socket:' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 	physicalCores := 0
 	if err == nil {
 		var sockets, coresPerSocket int
 		fmt.Sscanf(strings.TrimSpace(string(output)), "%d", &coresPerSocket)
 
 		// Get number of sockets
-		cmd = exec.Command("sh", "-c", "lscpu | grep '^Socket(s):' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-		output, err = cmd.Output()
+		output, err = runCommandOutput(slowProbeCommandTimeout, "sh", "-c", "lscpu | grep '^Socket(s):' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 		if err == nil {
 			fmt.Sscanf(strings.TrimSpace(string(output)), "%d", &sockets)
 		}
@@ -3803,8 +4830,7 @@ func getCPUModel() string {
 
 	// Get total logical CPU count reported by lscpu (host-wide when inside
 	// a container without lxcfs — see cgroup override below).
-	cmd = exec.Command("sh", "-c", "lscpu | grep '^CPU(s):' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
-	output, err = cmd.Output()
+	output, err = runCommandOutput(slowProbeCommandTimeout, "sh", "-c", "lscpu | grep '^CPU(s):' | cut -d':' -f2 | sed 's/^[[:space:]]*//'")
 	virtualCores := 0
 	if err == nil {
 		fmt.Sscanf(strings.TrimSpace(string(output)), "%d", &virtualCores)
@@ -3843,8 +4869,7 @@ func getCPUModel() string {
 	} else if physicalCores > 0 {
 		coreCount = physicalCores
 	} else {
-		cmd = exec.Command("sh", "-c", "grep -c '^processor' /proc/cpuinfo")
-		output, err = cmd.Output()
+		output, err = runCommandOutput(probeCommandTimeout, "sh", "-c", "grep -c '^processor' /proc/cpuinfo")
 		if err == nil {
 			fmt.Sscanf(strings.TrimSpace(string(output)), "%d", &coreCount)
 		}
@@ -3899,8 +4924,7 @@ func getVirtualizationType() string {
 
 		// Method 1: Check ComputerSystem Model (most reliable for VM detection)
 		// Virtual machines have specific model names that physical servers never have
-		cmd := exec.Command("wmic", "computersystem", "get", "model", "/format:list")
-		output, err := cmd.Output()
+		output, err := runCommandOutput(slowProbeCommandTimeout, "wmic", "computersystem", "get", "model", "/format:list")
 		if err == nil {
 			outputStr := strings.ToLower(string(output))
 			// Exact VM model names - these are ONLY used by virtual machines
@@ -3930,8 +4954,7 @@ func getVirtualizationType() string {
 		}
 
 		// Method 2: Check BIOS Manufacturer (not SerialNumber)
-		cmd = exec.Command("wmic", "bios", "get", "manufacturer", "/format:list")
-		output, err = cmd.Output()
+		output, err = runCommandOutput(slowProbeCommandTimeout, "wmic", "bios", "get", "manufacturer", "/format:list")
 		if err == nil {
 			outputStr := strings.ToLower(string(output))
 			// BIOS manufacturers that are VM-specific
@@ -3956,8 +4979,7 @@ func getVirtualizationType() string {
 		}
 
 		// Method 3: Check BaseBoard (motherboard) Manufacturer
-		cmd = exec.Command("wmic", "baseboard", "get", "manufacturer", "/format:list")
-		output, err = cmd.Output()
+		output, err = runCommandOutput(slowProbeCommandTimeout, "wmic", "baseboard", "get", "manufacturer", "/format:list")
 		if err == nil {
 			outputStr := strings.ToLower(string(output))
 			// Motherboard manufacturers that are VM-specific
@@ -4031,8 +5053,7 @@ func getVirtualizationType() string {
 	// Method 1: systemd-detect-virt (most reliable on modern Linux).
 	// Handles both hypervisor-based VMs ("kvm", "qemu", "xen", ...) and
 	// container runtimes ("lxc", "docker", "podman", "systemd-nspawn").
-	cmd := exec.Command("systemd-detect-virt")
-	output, err := cmd.Output()
+	output, err := runCommandOutput(probeCommandTimeout, "systemd-detect-virt")
 	if err == nil {
 		virtType := strings.TrimSpace(string(output))
 		// "none" means physical machine, anything else means virtualized
@@ -4070,8 +5091,7 @@ func getVirtualizationType() string {
 	}
 
 	// Method 2: Check for hypervisor vendor in lscpu (fallback if systemd-detect-virt not available)
-	cmd = exec.Command("sh", "-c", "lscpu 2>/dev/null | grep -i 'Hypervisor vendor' | cut -d':' -f2")
-	output, err = cmd.Output()
+	output, err = runCommandOutput(slowProbeCommandTimeout, "sh", "-c", "lscpu 2>/dev/null | grep -i 'Hypervisor vendor' | cut -d':' -f2")
 	if err == nil {
 		hypervisor := strings.TrimSpace(string(output))
 		if hypervisor != "" {
@@ -4085,8 +5105,7 @@ func getVirtualizationType() string {
 	}
 
 	// Method 3: Check /proc/cpuinfo for hypervisor flag
-	cmd = exec.Command("sh", "-c", "grep -w 'hypervisor' /proc/cpuinfo 2>/dev/null")
-	output, err = cmd.Output()
+	output, err = runCommandOutput(probeCommandTimeout, "sh", "-c", "grep -w 'hypervisor' /proc/cpuinfo 2>/dev/null")
 	if err == nil && len(strings.TrimSpace(string(output))) > 0 {
 		result := "VPS"
 		cacheMutex.Lock()
@@ -4097,8 +5116,7 @@ func getVirtualizationType() string {
 	}
 
 	// Method 4: Check DMI for known virtualization products
-	cmd = exec.Command("sh", "-c", "cat /sys/class/dmi/id/product_name 2>/dev/null")
-	output, err = cmd.Output()
+	output, err = runCommandOutput(probeCommandTimeout, "sh", "-c", "cat /sys/class/dmi/id/product_name 2>/dev/null")
 	if err == nil {
 		productName := strings.ToLower(strings.TrimSpace(string(output)))
 		// Only check for definite VM indicators (not "cloud" which could be physical cloud servers)
@@ -4161,66 +5179,18 @@ func getMemoryInfo() string {
 
 	// Step 2 — /proc/meminfo. Works for bare metal and for containers
 	// where lxcfs is alive and properly virtualising meminfo.
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		// Step 3a — /proc/meminfo unreadable (lxcfs ENOTCONN). Fall back
-		// to cgroup.current + sysinfo host total. This is the best we
-		// can do for an unlimited container with a broken lxcfs.
+	usedKB, totalKB, readable := procMeminfo()
+	if !readable || totalKB == 0 {
+		// Step 3 — /proc/meminfo unreadable (lxcfs ENOTCONN), or readable
+		// with MemTotal 0 (lxcfs quirk on unprivileged LXC, or an
+		// intentionally empty bind mount): resolveMemoryStats walks every
+		// alternative source (cgroup.current + sysinfo host total).
 		if u, t, ok := resolveMemoryStats(); ok && t > 0 {
 			return fmt.Sprintf("%s / %s", formatBytes(u), formatBytes(t))
 		}
 		return ""
 	}
-
-	// Parse /proc/meminfo
-	var memTotal, memAvailable, memFree, buffers, cached uint64
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-
-		key := strings.TrimSuffix(fields[0], ":")
-		value := fields[1]
-
-		switch key {
-		case "MemTotal":
-			fmt.Sscanf(value, "%d", &memTotal)
-		case "MemAvailable":
-			fmt.Sscanf(value, "%d", &memAvailable)
-		case "MemFree":
-			fmt.Sscanf(value, "%d", &memFree)
-		case "Buffers":
-			fmt.Sscanf(value, "%d", &buffers)
-		case "Cached":
-			fmt.Sscanf(value, "%d", &cached)
-		}
-	}
-
-	if memTotal == 0 {
-		// Step 3b — /proc/meminfo was readable but MemTotal is 0 (lxcfs
-		// quirk on unprivileged LXC, or an intentionally empty bind
-		// mount). resolveMemoryStats walks every alternative source.
-		if u, t, ok := resolveMemoryStats(); ok && t > 0 {
-			return fmt.Sprintf("%s / %s", formatBytes(u), formatBytes(t))
-		}
-		return ""
-	}
-
-	// Calculate used memory (same logic as getMemoryUsage)
-	var memUsed uint64
-	if memAvailable > 0 {
-		memUsed = memTotal - memAvailable
-	} else {
-		memUsed = memTotal - memFree - buffers - cached
-	}
-
-	// Convert to human-readable format
-	usedStr := formatBytes(memUsed * 1024) // /proc/meminfo is in KB, convert to bytes
-	totalStr := formatBytes(memTotal * 1024)
-
-	return fmt.Sprintf("%s / %s", usedStr, totalStr)
+	return fmt.Sprintf("%s / %s", formatBytes(usedKB*1024), formatBytes(totalKB*1024))
 }
 
 // Get swap information in format "used / total" (e.g., "75.12 MiB / 975.00 MiB")
@@ -4304,140 +5274,6 @@ func getSwapInfo() string {
 
 // Get disk information in format "used / total" (e.g., "9.86 GiB / 18.58 GiB")
 // This function aggregates all mounted filesystems (excluding tmpfs, devtmpfs, squashfs)
-func getDiskInfo() string {
-	// Check cache — same reason as getDiskUsage: df+awk is expensive to run every 3 s.
-	diskCacheMu.RLock()
-	if !diskInfoCacheTime.IsZero() && time.Since(diskInfoCacheTime) < diskCacheTTL {
-		v := diskInfoCache
-		diskCacheMu.RUnlock()
-		return v
-	}
-	diskCacheMu.RUnlock()
-
-	result := computeDiskInfo()
-
-	diskCacheMu.Lock()
-	diskInfoCache = result
-	diskInfoCacheTime = time.Now()
-	diskCacheMu.Unlock()
-
-	return result
-}
-
-func computeDiskInfo() string {
-	// Use gopsutil for cross-platform support
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		// Get all partitions and sum up
-		partitions, err := disk.Partitions(false)
-		if err == nil {
-			var totalSize, totalUsed uint64
-			seenBaseDisks := make(map[string]bool) // macOS: APFS deduplication
-			for _, partition := range partitions {
-				// Skip system reserved partitions on Windows
-				if runtime.GOOS == "windows" {
-					// Only include partitions with drive letters (C:, D:, etc.)
-					if len(partition.Mountpoint) >= 2 && partition.Mountpoint[1] == ':' {
-						usage, err := disk.Usage(partition.Mountpoint)
-						if err == nil && usage.Total > 0 {
-							totalSize += usage.Total
-							totalUsed += usage.Used
-						}
-					}
-				} else {
-					// macOS APFS: same deduplication logic as computeDiskUsage
-					mp := partition.Mountpoint
-					if mp != "/" && !strings.HasPrefix(mp, "/Volumes/") {
-						continue
-					}
-					if !strings.HasPrefix(partition.Device, "/dev/disk") {
-						continue
-					}
-					baseDisk := macOSBaseDisk(partition.Device)
-					if seenBaseDisks[baseDisk] {
-						continue
-					}
-					seenBaseDisks[baseDisk] = true
-					usage, err := disk.Usage(mp)
-					if err == nil && usage.Total > 0 {
-						totalSize += usage.Total
-						totalUsed += usage.Used
-					}
-				}
-			}
-			if totalSize > 0 {
-				usedStr := formatBytes(totalUsed)
-				totalStr := formatBytes(totalSize)
-				return fmt.Sprintf("%s / %s", usedStr, totalStr)
-			}
-		}
-		return ""
-	}
-
-	// Get total disk size and used space from LOCAL physical filesystems only (Linux)
-	// Exclude: tmpfs, devtmpfs, squashfs, overlay, aufs (containers)
-	// Exclude: nfs, nfs4, cifs, smb, smbfs, fuse, sshfs (network)
-	// Exclude: proc, sysfs, debugfs, securityfs, cgroup, etc. (virtual)
-	// Also filter to only include /dev/* devices to avoid duplicates
-	cmd := exec.Command("sh", "-c", `df -B1 -T 2>/dev/null | tail -n +2 | awk '
-		$1 ~ /^\/dev\// && 
-		$2 !~ /^(tmpfs|devtmpfs|squashfs|overlay|aufs|nfs|nfs4|cifs|smb|smbfs|fuse|sshfs|proc|sysfs|debugfs|securityfs|cgroup|cgroup2|pstore|bpf|tracefs|hugetlbfs|mqueue|configfs|fusectl|efivarfs|binfmt_misc|devpts|ramfs)$/ {
-			# Track unique devices to avoid double counting
-			if (!seen[$1]++) {
-				total += $3
-				used += $4
-			}
-		}
-		END {
-			if (total > 0) printf "%.0f %.0f\n", used+0.0, total+0.0
-			else print "0 0"
-		}'`)
-	output, err := cmd.Output()
-	if err == nil {
-		outputStr := strings.TrimSpace(string(output))
-		if outputStr != "" && outputStr != "0 0" {
-			var usedBytes, totalBytes uint64
-			fields := strings.Fields(outputStr)
-			if len(fields) >= 2 {
-				// Parse as uint64 to handle large numbers
-				var usedFloat, totalFloat float64
-				_, err1 := fmt.Sscanf(fields[0], "%f", &usedFloat)
-				_, err2 := fmt.Sscanf(fields[1], "%f", &totalFloat)
-
-				if err1 == nil && err2 == nil {
-					usedBytes = uint64(usedFloat)
-					totalBytes = uint64(totalFloat)
-
-					if totalBytes > 0 && usedBytes <= totalBytes {
-						usedStr := formatBytes(usedBytes)
-						totalStr := formatBytes(totalBytes)
-						return fmt.Sprintf("%s / %s", usedStr, totalStr)
-					}
-				}
-			}
-		}
-	}
-
-	// Fallback: use df -h for root partition only
-	cmd = exec.Command("sh", "-c", "df -h / | tail -1 | awk '{print $3 \"/\" $2}'")
-	output, err = cmd.Output()
-	if err == nil {
-		info := strings.TrimSpace(string(output))
-		if info != "" {
-			parts := strings.Split(info, "/")
-			if len(parts) == 2 {
-				used := strings.TrimSpace(parts[0])
-				total := strings.TrimSpace(parts[1])
-				// Add space before unit if missing
-				used = addSpaceBeforeUnit(used)
-				total = addSpaceBeforeUnit(total)
-				return fmt.Sprintf("%s / %s", used, total)
-			}
-			return info
-		}
-	}
-	return ""
-}
-
 // formatBytes converts bytes to human-readable format (B, KiB, MiB, GiB, TiB)
 func formatBytes(bytes uint64) string {
 	const unit = 1024
@@ -4459,76 +5295,6 @@ func formatBytes(bytes uint64) string {
 		return fmt.Sprintf("%s %s", formatted, units[exp])
 	}
 	return fmt.Sprintf("%.2f EiB", float64(bytes)/float64(div*unit))
-}
-
-// Helper function to add space before unit and normalize to MiB/GiB format
-func addSpaceBeforeUnit(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return s
-	}
-
-	// If already has space, normalize units only
-	if strings.Contains(s, " ") {
-		// Normalize: Gi -> GiB, Mi -> MiB, etc. (but avoid double conversion)
-		if strings.HasSuffix(s, " Gi") {
-			return strings.TrimSuffix(s, " Gi") + " GiB"
-		}
-		if strings.HasSuffix(s, " Mi") {
-			return strings.TrimSuffix(s, " Mi") + " MiB"
-		}
-		if strings.HasSuffix(s, " Ki") {
-			return strings.TrimSuffix(s, " Ki") + " KiB"
-		}
-		if strings.HasSuffix(s, " Ti") {
-			return strings.TrimSuffix(s, " Ti") + " TiB"
-		}
-		if strings.HasSuffix(s, " G") && !strings.HasSuffix(s, " GiB") {
-			return strings.TrimSuffix(s, " G") + " GiB"
-		}
-		if strings.HasSuffix(s, " M") && !strings.HasSuffix(s, " MiB") {
-			return strings.TrimSuffix(s, " M") + " MiB"
-		}
-		if strings.HasSuffix(s, " K") && !strings.HasSuffix(s, " KiB") {
-			return strings.TrimSuffix(s, " K") + " KiB"
-		}
-		if strings.HasSuffix(s, " T") && !strings.HasSuffix(s, " TiB") {
-			return strings.TrimSuffix(s, " T") + " TiB"
-		}
-		return s
-	}
-
-	// No space: find unit and add space, then normalize
-	// Try longer units first (GiB before Gi, Gi before G)
-	units := []struct {
-		old string
-		new string
-	}{
-		{"TiB", " TiB"},
-		{"GiB", " GiB"},
-		{"MiB", " MiB"},
-		{"KiB", " KiB"},
-		{"TB", " TiB"},
-		{"GB", " GiB"},
-		{"MB", " MiB"},
-		{"KB", " KiB"},
-		{"Ti", " TiB"},
-		{"Gi", " GiB"},
-		{"Mi", " MiB"},
-		{"Ki", " KiB"},
-		{"T", " TiB"},
-		{"G", " GiB"},
-		{"M", " MiB"},
-		{"K", " KiB"},
-	}
-
-	for _, unit := range units {
-		if idx := strings.Index(s, unit.old); idx > 0 {
-			// Insert space before unit and normalize
-			return s[:idx] + unit.new
-		}
-	}
-	return s
 }
 
 // macOSBaseDisk extracts the base APFS container name from a macOS device path.

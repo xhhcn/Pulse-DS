@@ -42,6 +42,9 @@ func TestSaveClientPushBatchWritesMetricAndTCPingHistory(t *testing.T) {
 		},
 	}
 
+	if err := store.Upsert(SystemMetric{ID: "push-client", Name: "Push Client"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SaveClientPushBatch(metric, []TCPingResult{{
 		ClientID:  "push-client",
 		Target:    "example.com",

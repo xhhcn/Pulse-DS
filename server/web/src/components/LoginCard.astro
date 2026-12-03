@@ -15,6 +15,12 @@ import ThemeMenu from './ThemeMenu.astro';
     <p id="login-subtitle" class="text-[13px] t-3 mt-1" data-i18n="login.subtitle">Enter the admin password to continue.</p>
 
     <form id="login-form" class="mt-6 flex flex-col gap-4" novalidate>
+      <!-- Only after a damaged database was replaced: the one-time code the server logged. -->
+      <div id="code-wrap" hidden>
+        <label class="field-label" for="setup-code" data-i18n="login.setupCode">Setup code</label>
+        <input id="setup-code" name="setup_code" type="text" class="input mono" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" aria-describedby="setup-code-hint" />
+        <p id="setup-code-hint" class="field-hint" data-i18n="login.setupCodeHint"></p>
+      </div>
       <div>
         <label class="field-label" for="password" data-i18n="login.password">Password</label>
         <div class="relative">

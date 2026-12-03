@@ -16,6 +16,7 @@ Pulse 的独立服务器（Dedicated Server）发行版。
 - 处理器、内存（每根 DIMM、ECC）、磁盘（SMART、温度、寿命、坏扇区）、文件系统、RAID、网卡链路、GPU、传感器、BMC/IPMI、主板与 BIOS
 - 服务端按规则给出 正常 / 注意 / 严重 及具体问题：SMART 失败、RAID 降级、ECC 不可纠正错误、链路断开、风扇停转、电源故障、过温、待重启等
 - 公开页面自动脱敏：序列号、内核、BIOS、主板、内存条型号仅管理员可见
+- Proxmox VE / PBS 宿主机按宿主机口径统计：系统名显示 Proxmox，ZFS ARC 不算已用内存，ZFS 池与 LVM-thin 按整池计容量，zvol、Ceph 映射与 LXC 子卷不算本机的盘，虚拟网桥与客户机网卡不重复计流量，ZFS 降级与重建进度进入健康判定；装在 LXC / Docker 里时只报容器自己的数据
 
 ## 快速安装（服务端）
 
@@ -80,8 +81,10 @@ powershell -ExecutionPolicy Bypass -Command "& { $env:AgentId='<ID>'; $env:Serve
 ## 升级
 
 - Docker：拉取新镜像后重建容器
-- 二进制：下载最新 `pulse-server-standalone-*` 覆盖 `/opt/pulse-ds/pulse-ds-server`
+- 二进制：下载最新 `pulse-server-standalone-*` 覆盖 `/opt/pulse-ds/pulse-ds-server`；重新运行一键安装脚本也可以，会保留数据并给服务加上 systemd 沙箱
 - 客户端：默认每日自动更新
+
+> v1.0.14 及更早安装的客户端，自动更新只替换程序。建议在管理页复制安装命令重新执行一次：Linux 上密钥会从 unit 文件移到只有 root 可读的 `/etc/pulse-ds-client.env`；macOS 上 smartctl 会复制到 `/opt/pulse-ds/bin`。新版探针不以 root 身份运行普通用户可改写的 Homebrew 程序，不重装的话 macOS 主机的 SMART 信息会空着。
 
 ## 卸载
 
@@ -116,7 +119,7 @@ Linux（systemd）：
 ```bash
 sudo systemctl stop pulse-ds-client pulse-ds-client-update.timer 2>/dev/null; \
 sudo systemctl disable pulse-ds-client pulse-ds-client-update.timer 2>/dev/null; \
-sudo rm -f /opt/pulse-ds/probe-client /opt/pulse-ds/update.sh \
+sudo rm -f /opt/pulse-ds/probe-client /opt/pulse-ds/update.sh /etc/pulse-ds-client.env \
   /etc/systemd/system/pulse-ds-client.service \
   /etc/systemd/system/pulse-ds-client-update.service \
   /etc/systemd/system/pulse-ds-client-update.timer && \
@@ -147,6 +150,8 @@ Stop-ScheduledTask -TaskName 'PulseDSClient' -ErrorAction SilentlyContinue; Unre
 - **备份即密钥**：`metrics.db` 含管理员密码哈希与所有 Secret，按生产数据库对待；`pulse-ds-backup` / `pulse-ds-migrate` 可热备份与迁移。
 - **反向代理 / CDN**：设置 `TRUSTED_PROXIES`（逗号分隔的 IP 或 CIDR），否则登录限流与 SSE 上限按代理 IP 计数。
 - **Docker**：`docker-compose.yaml` 已设置 45 秒优雅停止，请勿缩短。
+- **健康检查**：`/healthz` 在探针数据写不进数据库（磁盘满、只读）时返回 503，Docker 会显示 unhealthy，原因写在服务端日志里。
+- **数据库损坏**：服务端会把损坏的库改名为 `metrics.db.corrupt-<时间>`，用空库继续运行。这时最好用 `pulse-ds-restore` 恢复备份；若要直接重新设置管理员密码，需要一次性设置码，它写在服务端启动日志里（`journalctl -u pulse-ds-server` 或 `docker logs`），也保存在数据目录的 `setup-code.txt`。
 
 ## 发布页
 

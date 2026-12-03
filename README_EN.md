@@ -16,6 +16,7 @@ Keeps the Pulse backend and data format, adds full hardware collection with heal
 - Processor, memory (per DIMM, ECC), disks (SMART, temperature, life, bad sectors), filesystems, RAID, NIC links, GPUs, sensors, BMC/IPMI, board and BIOS
 - The server classifies each host as OK / Warning / Critical with concrete issues: SMART failure, degraded RAID, uncorrectable ECC errors, link down, stopped fans, PSU failure, overheating, pending reboot and more
 - The public view is masked automatically: serials, kernel, BIOS, board and DIMM part numbers are admin-only
+- Proxmox VE / PBS hosts are measured as hosts: the OS shows as Proxmox, the ZFS ARC does not count as used memory, ZFS pools and LVM-thin pools count once each, zvols, Ceph mappings and LXC subvolumes are not the host's disks, bridges and guest interfaces do not double the traffic, and a degraded or resilvering ZFS pool shows in the health check; inside LXC or Docker the agent reports only the container's own figures
 
 ## Quick install (server)
 
@@ -80,8 +81,10 @@ The client is push-only and opens no port by default. The installer also install
 ## Upgrading
 
 - Docker: pull the new image and recreate the container
-- Binary: download the latest `pulse-server-standalone-*` over `/opt/pulse-ds/pulse-ds-server`
+- Binary: download the latest `pulse-server-standalone-*` over `/opt/pulse-ds/pulse-ds-server`; running the one-line installer again also works, keeps the data and adds a systemd sandbox to the service
 - Clients: self-update daily by default
+
+> A client installed with v1.0.14 or earlier gets only the new program from its self-update. Run its install command (copy it from the admin page) once more: on Linux the secret moves from the unit file to the root-only `/etc/pulse-ds-client.env`; on macOS smartctl is copied to `/opt/pulse-ds/bin`. The new agent will not run a Homebrew program that a non-root user can change while it runs as root, so without the reinstall a Mac's SMART data stays empty.
 
 ## Uninstall
 
@@ -116,7 +119,7 @@ Linux (systemd):
 ```bash
 sudo systemctl stop pulse-ds-client pulse-ds-client-update.timer 2>/dev/null; \
 sudo systemctl disable pulse-ds-client pulse-ds-client-update.timer 2>/dev/null; \
-sudo rm -f /opt/pulse-ds/probe-client /opt/pulse-ds/update.sh \
+sudo rm -f /opt/pulse-ds/probe-client /opt/pulse-ds/update.sh /etc/pulse-ds-client.env \
   /etc/systemd/system/pulse-ds-client.service \
   /etc/systemd/system/pulse-ds-client-update.service \
   /etc/systemd/system/pulse-ds-client-update.timer && \
@@ -147,6 +150,8 @@ Stop-ScheduledTask -TaskName 'PulseDSClient' -ErrorAction SilentlyContinue; Unre
 - **A backup is a key ring**: `metrics.db` holds the admin password hash and every secret. Treat it as the production database; `pulse-ds-backup` / `pulse-ds-migrate` take hot backups and migrate.
 - **Reverse proxy / CDN**: set `TRUSTED_PROXIES` (comma-separated IPs or CIDRs), otherwise login rate limits and SSE caps count per proxy address.
 - **Docker**: `docker-compose.yaml` sets a 45 s graceful stop; do not shorten it.
+- **Health check**: `/healthz` answers 503 while agent data cannot be written to the database (a full or read-only disk), so Docker shows the container as unhealthy; the reason is in the server log.
+- **A damaged database**: the server renames it to `metrics.db.corrupt-<time>` and carries on with an empty one. Restoring a backup with `pulse-ds-restore` is best; to set a new admin password instead you need the one-time setup code from the server's start-up log (`journalctl -u pulse-ds-server` or `docker logs`), also kept in `setup-code.txt` in the data directory.
 
 ## Releases
 

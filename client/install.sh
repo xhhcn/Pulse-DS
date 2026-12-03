@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # Pulse Client Installation Script for Linux and macOS
-# Usage: curl -sSL https://raw.githubusercontent.com/xhhcn/Pulse-DS/main/client/install.sh | sudo bash -s -- --id YOUR_ID --server http://YOUR_SERVER:8080
+# Usage: curl -sSL https://raw.githubusercontent.com/xhhcn/Pulse-DS/main/client/install.sh | sudo bash -s -- --id YOUR_ID --server http://YOUR_SERVER:8018
 #
 
 set -e
@@ -20,6 +20,8 @@ NC='\033[0m' # No Color
 INSTALL_DIR="/opt/pulse-ds"
 SERVICE_NAME="pulse-ds-client"
 UPDATE_SERVICE_NAME="pulse-ds-client-update"
+# Linux: SECRET lives here (root-only), not in the unit (see create_service_linux)
+SECRET_ENV_FILE="/etc/pulse-ds-client.env"
 GITHUB_REPO="https://raw.githubusercontent.com/xhhcn/Pulse-DS/main/client"
 # 0 = no HTTP listener (push mode only, nothing exposed on the host);
 # pass --port N to enable the pull-mode listener.
@@ -76,6 +78,18 @@ systemd_escape_env() {
     value="${value//\"/\\\"}"
     value="${value//%/%%}"
     printf '%s' "$value"
+}
+
+# Double-quoted value for a systemd EnvironmentFile. Inside double quotes
+# systemd, like sh, unescapes only \ " ` and $; newlines are rejected earlier,
+# so escaping those four keeps any value verbatim. (% is not special there.)
+env_file_quote() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//\`/\\\`}"
+    value="${value//\$/\\\$}"
+    printf '"%s"' "$value"
 }
 
 xml_escape() {
@@ -155,7 +169,7 @@ show_help() {
     echo "Options:"
     echo "  --id ID              Agent ID (required, must match server config)"
     echo "  --name NAME          Agent display name (optional, defaults to ID)"
-    echo "  --server URL         Server base URL (required, e.g., http://your-server:8080)"
+    echo "  --server URL         Server base URL (required, e.g., http://your-server:8018)"
     echo "  --port PORT          Pull-mode listener port (optional, default: 0 = disabled)"
     echo "  --secret SECRET      Secret for authentication (optional)"
     echo "  --auto-update        Enable auto-update (default: enabled)"
@@ -167,11 +181,11 @@ show_help() {
     echo "  --help, -h           Show this help message"
     echo ""
     echo "Example:"
-    echo "  $0 --id my-server-1 --server http://monitor.example.com:8080 --secret my-secret"
-    echo "  $0 --id my-server-1 --server http://monitor.example.com:8080 --no-auto-update"
+    echo "  $0 --id my-server-1 --server http://monitor.example.com:8018 --secret my-secret"
+    echo "  $0 --id my-server-1 --server http://monitor.example.com:8018 --no-auto-update"
     echo ""
     echo "Or using curl:"
-    echo "  curl -sSL https://raw.githubusercontent.com/xhhcn/Pulse-DS/main/client/install.sh | sudo bash -s -- --id my-server-1 --server http://monitor.example.com:8080 --secret my-secret"
+    echo "  curl -sSL https://raw.githubusercontent.com/xhhcn/Pulse-DS/main/client/install.sh | sudo bash -s -- --id my-server-1 --server http://monitor.example.com:8018 --secret my-secret"
 }
 
 # Prompt for required values if not provided
@@ -182,7 +196,7 @@ prompt_values() {
     fi
 
     if [ -z "$SERVER_BASE" ]; then
-        read -r -p "Enter Server URL (e.g., http://your-server:8080): " SERVER_BASE
+        read -r -p "Enter Server URL (e.g., http://your-server:8018): " SERVER_BASE
         [ -z "$SERVER_BASE" ] && error "Server URL is required"
     fi
 
@@ -262,18 +276,32 @@ has_bmc() {
 install_tools() {
     [ "$INSTALL_TOOLS" = true ] || return 0
     if [[ "$OS" == "Darwin" ]]; then
-        command -v smartctl >/dev/null 2>&1 && return 0
-        local brew=""
-        for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && brew="$b" && break; done
-        if [ -n "$brew" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-            info "Installing smartmontools via Homebrew (as $SUDO_USER)..."
-            if sudo -u "$SUDO_USER" "$brew" install smartmontools >/dev/null 2>&1; then
-                success "smartmontools installed"
+        if ! command -v smartctl >/dev/null 2>&1 && [ ! -x /opt/homebrew/sbin/smartctl ] && [ ! -x /usr/local/sbin/smartctl ]; then
+            local brew=""
+            for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [ -x "$b" ] && brew="$b" && break; done
+            if [ -n "$brew" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+                info "Installing smartmontools via Homebrew (as $SUDO_USER)..."
+                if sudo -u "$SUDO_USER" "$brew" install smartmontools >/dev/null 2>&1; then
+                    success "smartmontools installed"
+                else
+                    warn "Homebrew could not install smartmontools; run 'brew install smartmontools' later, then this installer again, for SMART data"
+                fi
             else
-                warn "Homebrew could not install smartmontools; run 'brew install smartmontools' later for SMART data"
+                warn "Homebrew not found; run 'brew install smartmontools' later, then this installer again, for SMART data"
             fi
-        else
-            warn "Homebrew not found; run 'brew install smartmontools' later for SMART data"
+        fi
+        # The agent runs as root and will not run a tool from a directory the
+        # Mac's user can write (Homebrew's): keep a root-owned copy beside it.
+        local sc=""
+        for b in /opt/homebrew/sbin/smartctl /usr/local/sbin/smartctl /opt/homebrew/bin/smartctl /usr/local/bin/smartctl; do
+            [ -x "$b" ] && sc="$b" && break
+        done
+        if [ -n "$sc" ]; then
+            if mkdir -p "$INSTALL_DIR/bin" && install -o root -g wheel -m 0755 "$sc" "$INSTALL_DIR/bin/smartctl"; then
+                success "smartctl copied to $INSTALL_DIR/bin for the agent"
+            else
+                warn "Could not copy smartctl to $INSTALL_DIR/bin; SMART data stays empty"
+            fi
         fi
         return 0
     fi
@@ -312,22 +340,49 @@ install_tools() {
     fi
 }
 
+#
+# Downloads to a temporary file, checks it actually is a binary for this
+# platform, and only then moves it into place:
+#   * curl needs -f, or an HTTP 404/500 body (a GitHub error page) is written
+#     out as the "binary" and happily chmod +x'd and launched;
+#   * validate_binary was defined but never called here, so nothing caught that;
+#   * writing straight onto $INSTALL_DIR/probe-client fails with ETXTBSY when
+#     the agent is already running, which is exactly the re-install case.
+# mv -f over the same filesystem is atomic and replaces the directory entry, so
+# a running agent keeps its now-unlinked inode and the next start picks up the
+# new one.
 download_binary() {
     info "Creating installation directory: $INSTALL_DIR"
     mkdir -p "$INSTALL_DIR"
 
     info "Downloading Pulse client (${BINARY_NAME})..."
     local download_url="${GITHUB_REPO}/${BINARY_NAME}"
+    local tmp_binary="${INSTALL_DIR}/probe-client.tmp"
+
+    rm -f "$tmp_binary"
 
     if command -v curl &>/dev/null; then
-        curl -sSL "$download_url" -o "$INSTALL_DIR/probe-client" || error "Failed to download binary"
+        curl -fsSL --proto '=https' --connect-timeout 15 --max-time 300 "$download_url" -o "$tmp_binary" \
+            || { rm -f "$tmp_binary"; error "Failed to download binary"; }
     elif command -v wget &>/dev/null; then
-        wget -q "$download_url" -O "$INSTALL_DIR/probe-client" || error "Failed to download binary"
+        # wget has no --proto equivalent, so enforce HTTPS ourselves.
+        case "$download_url" in
+            https://*) ;;
+            *) error "Refusing to download over a non-HTTPS URL: $download_url" ;;
+        esac
+        wget -q --tries=3 --timeout=120 "$download_url" -O "$tmp_binary" \
+            || { rm -f "$tmp_binary"; error "Failed to download binary"; }
     else
         error "Neither curl nor wget found. Please install one of them."
     fi
 
-    chmod +x "$INSTALL_DIR/probe-client"
+    if ! validate_binary "$tmp_binary"; then
+        rm -f "$tmp_binary"
+        error "Downloaded file is not a valid ${OS} binary (server returned an error page?)"
+    fi
+
+    chmod +x "$tmp_binary"
+    mv -f "$tmp_binary" "$INSTALL_DIR/probe-client"
     success "Downloaded and installed probe-client"
 }
 
@@ -341,7 +396,27 @@ create_service_linux() {
     [ -n "$AGENT_NAME" ] && env_lines+="Environment=\"AGENT_NAME=$(systemd_escape_env "$AGENT_NAME")\""$'\n'
     env_lines+="Environment=\"SERVER_BASE=$(systemd_escape_env "$SERVER_BASE")\""$'\n'
     env_lines+="Environment=\"CLIENT_PORT=$(systemd_escape_env "$CLIENT_PORT")\""$'\n'
-    [ -n "$SECRET" ]     && env_lines+="Environment=\"SECRET=$(systemd_escape_env "$SECRET")\""$'\n'
+
+    # SECRET goes into a root-only EnvironmentFile rather than an Environment=
+    # line: systemd shows every Environment= value to any local user who asks
+    # (`systemctl show pulse-ds-client -p Environment`), whatever the unit file's
+    # mode, while an EnvironmentFile is read by systemd itself and only its
+    # path is shown. Created under umask 077 so it is never readable by others,
+    # not even between creation and chmod.
+    local old_umask
+    old_umask=$(umask)
+    umask 077
+    if [ -n "$SECRET" ]; then
+        rm -f "${SECRET_ENV_FILE}.tmp"
+        printf 'SECRET=%s\n' "$(env_file_quote "$SECRET")" > "${SECRET_ENV_FILE}.tmp"
+        chmod 600 "${SECRET_ENV_FILE}.tmp"
+        mv -f "${SECRET_ENV_FILE}.tmp" "$SECRET_ENV_FILE"
+        env_lines+="EnvironmentFile=${SECRET_ENV_FILE}"$'\n'
+    else
+        rm -f "$SECRET_ENV_FILE"
+    fi
+
+    # The unit no longer holds the secret; it is root-only all the same.
 
     cat > /etc/systemd/system/${SERVICE_NAME}.service << EOF
 [Unit]
@@ -363,10 +438,16 @@ LogRateLimitBurst=50
 [Install]
 WantedBy=multi-user.target
 EOF
+    umask "$old_umask"
+
+    chmod 600 /etc/systemd/system/${SERVICE_NAME}.service
 
     systemctl daemon-reload
     systemctl enable ${SERVICE_NAME}
-    systemctl start ${SERVICE_NAME}
+    # restart, not start: on a re-install the agent is already running, and
+    # start would leave it on the old binary and settings until the next boot
+    # (the macOS path re-bootstraps for the same reason).
+    systemctl restart ${SERVICE_NAME}
     success "systemd service created and started"
 }
 
@@ -424,6 +505,13 @@ create_service_macos() {
     env_xml+="        <key>CLIENT_PORT</key>"$'\n'"        <string>$(xml_escape "$CLIENT_PORT")</string>"$'\n'
     [ -n "$SECRET" ] && env_xml+="        <key>SECRET</key>"$'\n'"        <string>$(xml_escape "$SECRET")</string>"$'\n'
 
+    # The plist embeds SECRET; create it root-only from the start rather than
+    # relying on the chmod below, which would leave the secret world-readable
+    # between creation and chmod.
+    local old_umask
+    old_umask=$(umask)
+    umask 077
+
     cat > "$MACOS_PLIST_PATH" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -449,9 +537,13 @@ $(printf '%s' "$env_xml")    </dict>
 </dict>
 </plist>
 EOF
+    umask "$old_umask"
 
     # Use bootstrap/bootout (modern API, required on macOS 11+)
     # bootout removes an existing registration so we can re-register cleanly
+    # The plist carries the agent secret; keep it readable by root only
+    # (launchd accepts 0600 for root-owned daemons).
+    chmod 600 "$MACOS_PLIST_PATH"
     launchctl bootout system/${MACOS_PLIST_LABEL} 2>/dev/null || true
     launchctl bootstrap system "$MACOS_PLIST_PATH"
     success "launchd daemon created and started"
@@ -612,13 +704,24 @@ main() {
 
     log_msg "[INFO] Checking for updates (${binary_name})..."
 
+    # -f matters: without it curl writes an HTTP error body (a GitHub 404 page)
+    # to $TEMP_BINARY and exits 0, and only validate_binary below stands between
+    # that and an "update" that replaces a working agent with an HTML file.
     if command -v curl &>/dev/null; then
-        if ! curl -sSL --connect-timeout 15 --max-time 120 "$download_url" -o "$TEMP_BINARY" 2>/dev/null; then
+        if ! curl -fsSL --proto '=https' --connect-timeout 15 --max-time 300 "$download_url" -o "$TEMP_BINARY" 2>/dev/null; then
             log_msg "[WARN] Download failed, will retry next cycle"
             exit 0
         fi
     elif command -v wget &>/dev/null; then
-        if ! wget -q --timeout=120 "$download_url" -O "$TEMP_BINARY" 2>/dev/null; then
+        # wget has no --proto equivalent, so enforce HTTPS ourselves.
+        case "$download_url" in
+            https://*) ;;
+            *)
+                log_msg "[ERROR] Refusing to download over a non-HTTPS URL: $download_url"
+                exit 1
+                ;;
+        esac
+        if ! wget -q --tries=3 --timeout=120 "$download_url" -O "$TEMP_BINARY" 2>/dev/null; then
             log_msg "[WARN] Download failed, will retry next cycle"
             exit 0
         fi
@@ -738,13 +841,13 @@ show_status() {
         if [ "$AUTO_UPDATE" = true ]; then
             echo "  systemctl stop ${SERVICE_NAME} ${UPDATE_SERVICE_NAME}.timer && \\"
             echo "  systemctl disable ${SERVICE_NAME} ${UPDATE_SERVICE_NAME}.timer && \\"
-            echo "  rm -rf ${INSTALL_DIR} /etc/systemd/system/${SERVICE_NAME}.service \\"
+            echo "  rm -rf ${INSTALL_DIR} ${SECRET_ENV_FILE} /etc/systemd/system/${SERVICE_NAME}.service \\"
             echo "  /etc/systemd/system/${UPDATE_SERVICE_NAME}.service \\"
             echo "  /etc/systemd/system/${UPDATE_SERVICE_NAME}.timer && \\"
             echo "  systemctl daemon-reload"
         else
             echo "  systemctl stop ${SERVICE_NAME} && systemctl disable ${SERVICE_NAME} && \\"
-            echo "  rm -rf ${INSTALL_DIR} /etc/systemd/system/${SERVICE_NAME}.service && \\"
+            echo "  rm -rf ${INSTALL_DIR} ${SECRET_ENV_FILE} /etc/systemd/system/${SERVICE_NAME}.service && \\"
             echo "  systemctl daemon-reload"
         fi
     fi

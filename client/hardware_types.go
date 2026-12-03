@@ -99,7 +99,13 @@ type RAIDArray struct {
 type ZFSPool struct {
 	Name   string `json:"name"`
 	State  string `json:"state"`
-	Errors int64  `json:"errors"`
+	Errors int64  `json:"errors"` // read, write and checksum errors, and data errors
+	// From `zpool status`: the data vdevs' layout ("mirror", "raidz2 ×2",
+	// "stripe"), their disks online and in all, and a resilver's progress.
+	Layout        string   `json:"layout,omitempty"`
+	DevicesTotal  int      `json:"devices_total,omitempty"`
+	DevicesOnline int      `json:"devices_online,omitempty"`
+	RebuildPct    *float64 `json:"rebuild_pct,omitempty"`
 }
 
 type Sensor struct {

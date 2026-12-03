@@ -77,12 +77,18 @@ export function healthKeyOf(raw: any): HealthKey {
   return hasHw ? 'unknown' : '';
 }
 
+/**
+ * Changes when a new TCPing sample lands (the detail panel then re-reads the
+ * history). A target the agent skipped (no route of its address family from
+ * this host) adds no history row, so only the skipped state counts for it,
+ * not the time of each skip.
+ */
 export function tcpingSignature(raw: any): string {
   const d = raw?.tcping_data;
   if (!d || typeof d !== 'object') return '';
   return Object.keys(d)
     .sort()
-    .map((k) => `${k}@${d[k]?.timestamp || ''}`)
+    .map((k) => (d[k]?.skipped === true ? `${k}#skip` : `${k}@${d[k]?.timestamp || ''}`))
     .join('|');
 }
 
