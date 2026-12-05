@@ -469,7 +469,7 @@ function refreshHost(id: string): void {
  * SSEClient). Only the loss is announced, not every reconnect.
  */
 function setLive(stateName: string): void {
-  // The stream's state (connecting, live, reconnecting, offline) for custom code.
+  // The stream's state (connecting, live, reconnecting, offline), for automated checks.
   document.getElementById('monitor-root')?.setAttribute('data-live', stateName);
   const el = document.getElementById('live-indicator');
   const txt = document.getElementById('live-text');

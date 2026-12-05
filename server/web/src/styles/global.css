@@ -3577,10 +3577,17 @@ html[lang='en'] .ev-head {
   transition: bottom 0.15s ease;
 }
 /* A dialog on a phone is a full-screen sheet with its buttons along the
-   bottom edge: a toast rises above them instead of covering them. */
+   bottom edge: a toast rises 8 px above them instead of covering them or
+   sitting on the footer's rule. The footer is a 1 px rule, 12 px, a 36 px
+   button (40 px for a finger) and 16 px. */
 @media (max-width: 639px) {
   body.modal-open .toast-host {
-    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(73px + env(safe-area-inset-bottom, 0px));
+  }
+}
+@media (max-width: 639px) and (pointer: coarse) {
+  body.modal-open .toast-host {
+    bottom: calc(77px + env(safe-area-inset-bottom, 0px));
   }
 }
 .toast {

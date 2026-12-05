@@ -1429,9 +1429,10 @@ func (s *Store) SetPasswordIfUnset(password string) (bool, error) {
 // damaged (see NewStore): until a password is set with the one-time setup
 // code, the first-run setup is refused (see handleAuthSetup). Without it an
 // anonymous visitor, or a bot watching /api/auth/status, could set the admin
-// password, and with it custom code for every visitor. The address a request
-// comes from cannot stand in for the code: behind the Docker image's nginx,
-// or any reverse proxy on the same machine, every visitor comes from
+// password, and with it the whole console: every server's addresses, the
+// agents' shared secret and the alert channels' credentials. The address a
+// request comes from cannot stand in for the code: behind the Docker image's
+// nginx, or any reverse proxy on the same machine, every visitor comes from
 // 127.0.0.1.
 const setupLockKey = "setup_locked"
 
