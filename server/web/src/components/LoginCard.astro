@@ -3,47 +3,52 @@ import Icon from './Icon.astro';
 import ThemeMenu from './ThemeMenu.astro';
 ---
 
+<!-- DS's sign-in card: the brand, a short title, labelled fields and, at its
+     foot, the way back and the language and theme. Everything is in the card
+     (and so in the page's main landmark). -->
 <main class="login-wrap">
-  <div class="login-card">
-    <div class="flex items-center gap-2.5 mb-7">
-      <span id="brand-logo" class="inline-flex w-8 h-8 items-center justify-center rounded-lg" aria-hidden="true">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" class="default-logo"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M6.5 12h2l2-6 3 18 2.5-12h2" /><path stroke="currentColor" stroke-linecap="round" stroke-width="1.8" d="M2.5 12h2M19.5 12h2" opacity="0.5" /></svg>
-      </span>
-      <span id="brand-text" class="brand-name">Pulse-DS</span>
-    </div>
-    <h1 id="login-title" class="text-[16px] font-semibold" data-i18n="login.title">Sign in</h1>
-    <p id="login-subtitle" class="text-[13px] t-3 mt-1" data-i18n="login.subtitle">Enter the admin password to continue.</p>
-
-    <form id="login-form" class="mt-6 flex flex-col gap-4" novalidate>
-      <!-- Only after a damaged database was replaced: the one-time code the server logged. -->
-      <div id="code-wrap" hidden>
-        <label class="field-label" for="setup-code" data-i18n="login.setupCode">Setup code</label>
-        <input id="setup-code" name="setup_code" type="text" class="input mono" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" aria-describedby="setup-code-hint" />
-        <p id="setup-code-hint" class="field-hint" data-i18n="login.setupCodeHint"></p>
+  <div class="login-box">
+    <div class="login-card">
+      <div class="login-brand">
+        <span id="brand-logo" class="login-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" class="default-logo"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M6.5 12h2l2-6 3 18 2.5-12h2" /><path stroke="currentColor" stroke-linecap="round" stroke-width="1.8" d="M2.5 12h2M19.5 12h2" opacity="0.5" /></svg>
+        </span>
+        <span id="brand-text" class="login-brand-name">Pulse-DS</span>
       </div>
-      <div>
-        <label class="field-label" for="password" data-i18n="login.password">Password</label>
-        <div class="relative">
-          <input id="password" name="password" type="password" class="input pr-11" required autocomplete="current-password" autofocus />
-          <button type="button" id="toggle-password" class="icon-btn icon-btn-sm absolute right-1.5 top-1/2 -translate-y-1/2" data-i18n-title="login.show">
-            <span class="i-show"><Icon name="eye" size={15} /></span><span class="i-hide" hidden><Icon name="eye-off" size={15} /></span>
-          </button>
+      <h1 id="login-title" class="login-title" data-i18n="login.title">Sign in</h1>
+      <p id="login-subtitle" class="login-sub" data-i18n="login.subtitle">Enter the admin password to continue.</p>
+
+      <form id="login-form" class="login-form" novalidate>
+        <!-- Only after a damaged database was replaced: the one-time code the server logged. -->
+        <div id="code-wrap" hidden>
+          <label class="field-label" for="setup-code" data-i18n="login.setupCode">Setup code</label>
+          <input id="setup-code" name="setup_code" type="text" class="input mono" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" aria-describedby="setup-code-hint" />
+          <p id="setup-code-hint" class="field-hint" data-i18n="login.setupCodeHint"></p>
         </div>
-      </div>
-      <div id="confirm-wrap" hidden>
-        <label class="field-label" for="confirm" data-i18n="login.confirm">Confirm password</label>
-        <input id="confirm" name="confirm" type="password" class="input" autocomplete="new-password" />
-      </div>
-      <p id="login-error" class="field-error" hidden></p>
-      <button type="submit" id="login-submit" class="btn btn-primary w-full h-10 mt-1" data-i18n="login.submit">Sign in</button>
-    </form>
+        <div>
+          <label class="field-label" for="password" data-i18n="login.password">Password</label>
+          <div class="field-pw">
+            <input id="password" name="password" type="password" class="input has-eye" required autocomplete="current-password" autofocus />
+            <button type="button" id="toggle-password" class="field-eye" data-i18n-title="login.show">
+              <span class="i-show"><Icon name="eye" size={16} /></span><span class="i-hide" hidden><Icon name="eye-off" size={16} /></span>
+            </button>
+          </div>
+        </div>
+        <div id="confirm-wrap" hidden>
+          <label class="field-label" for="confirm" data-i18n="login.confirm">Confirm password</label>
+          <input id="confirm" name="confirm" type="password" class="input" autocomplete="new-password" />
+        </div>
+        <p id="login-error" class="field-error" hidden></p>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-lg w-full"><span id="login-submit-text" data-i18n="login.submit">Sign in</span></button>
+      </form>
 
-    <div class="flex items-center justify-between mt-6 pt-5 border-t border-[var(--border)]">
-      <a href="/" class="text-[12px] t-3 hover:text-[var(--text)] inline-flex items-center gap-1.5 transition-colors"><Icon name="chevron-left" size={13} /><span data-i18n="login.back">Back</span></a>
-      <!-- 8 px apart: on a touch screen each button's target reaches 8 px out (global.css), so neither covers the other. -->
-      <div class="flex items-center gap-2">
-        <button id="lang-btn" type="button" class="icon-btn icon-btn-sm" data-i18n-title="common.language"><Icon name="languages" size={15} /></button>
-        <ThemeMenu compact />
+      <div class="login-foot">
+        <a href="/" class="login-back-link"><Icon name="chevron-left" size={16} /><span data-i18n="login.back">Back to dashboard</span></a>
+        <!-- 8 px apart: on a touch screen each button's target reaches out a little (global.css), so neither covers the other. -->
+        <div class="login-foot-tools">
+          <button id="lang-btn" type="button" class="icon-btn" data-i18n-title="common.language" title="Language"><Icon name="languages" size={16} /></button>
+          <ThemeMenu compact />
+        </div>
       </div>
     </div>
   </div>

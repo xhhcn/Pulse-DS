@@ -2,71 +2,119 @@
 @tailwind components;
 
 /* ============================================================
-   Pulse-DS — plain design system
+   Pulse-DS — the look of upstream Pulse (after Beszel)
    ------------------------------------------------------------
-   One system font stack, five text sizes (12 / 13 / 14 / 16 / 22),
-   three weights (400 / 500 / 600), hairline borders, no shadows,
-   colour only where it carries meaning (status, thresholds).
+   Inter with tabular figures, warm-tinted greys in light and cool ones in
+   dark, Beszel's radii (8.8 / 10.8 / 12.8 px), a framed top bar and content
+   card, 40 px controls, hairline borders, colour where it carries meaning
+   (status, thresholds). Values are measured from Pulse v1.3.76.
    ============================================================ */
+
+/* Inter, as in Pulse and Beszel: Latin letters and figures look the same on
+   every platform. Chinese has no glyphs in it and falls through to the
+   system's font (PingFang, Microsoft YaHei, Noto Sans CJK). Inter 4.1, SIL
+   Open Font License (assets/fonts/LICENSE-Inter.txt); Base.astro preloads it. */
+@font-face {
+  font-family: InterVariable;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../assets/fonts/InterVariable.woff2') format('woff2');
+}
+
 /* The light palette is the base: the light theme and every printout use it.
    The dark palette below replaces it on screen only, because paper is white
    (printing dropped the dark backgrounds and kept their light text, so the
    names and figures came out as the faintest grey on the page). */
 :root {
   color-scheme: light;
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'PingFang SC',
+  --font-sans: InterVariable, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  /* DS's radii, crisper than Beszel's 8.8 / 10.8 / 12.8: small items (tags,
+     menu items), controls and rows, cards and dialogs. */
+  --radius-sm: 6px;
   --radius: 8px;
   --radius-lg: 10px;
-  /* Three text levels, the same lightness steps in both themes. --text-3 still
-     reaches 4.5:1 on --surface-2, the darkest surface text sits on. */
-  --border-soft: rgba(0, 0, 0, 0.05);
-  --bg: #f6f6f7;
+  /* The page's ground; fields and outline buttons sit on it too, a step
+     below the card they are in. DS keeps its cool zinc greys where Beszel's
+     are warm: each step has the luminance of Beszel's, so every contrast
+     stays as it was. */
+  --bg: #fafafa;
+  --field: #fafafa;
   --surface: #ffffff;
-  /* Layers that float over other content (dialogs, menus, toasts) stay this
-     opaque shade even where --surface is translucent (glass mode). */
+  /* Layers that float over other content (dialogs, toasts). */
   --surface-solid: #ffffff;
-  --surface-2: #f2f2f4;
-  --surface-3: #e6e6ea;
-  --border: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.16);
+  /* Menus: white in light, the page's ground in dark (Beszel's popover). */
+  --popover: #ffffff;
+  /* Quiet fills: a hovered row, a pill; tracks, keys and stronger fills;
+     the table's heading row. */
+  --surface-2: #f4f4f5;
+  --surface-3: #efeff1;
+  --head: #f7f7f8;
+  /* A card's heading band (the card layout) and the card's edge. */
+  --card-head: rgba(239, 239, 242, 0.3);
+  --card-line: rgba(218, 218, 223, 0.6);
+  /* Beszel's accent: a hovered or open button, a menu item under the
+     pointer; the sorted column's heading. */
+  --accent: rgba(239, 239, 242, 0.7);
+  --accent-strong: #efeff2;
+  --chip: rgba(0, 0, 0, 0.05);
+  /* Beszel's border, the card edge (the same, lighter) and the line
+     between rows. */
+  --border: #dadadf;
+  --border-strong: #dadadf;
+  --border-card: rgba(212, 212, 217, 0.5);
+  --border-soft: rgba(218, 218, 223, 0.6);
   --scroll-thumb: rgba(0, 0, 0, 0.22);
   --scroll-thumb-hover: rgba(0, 0, 0, 0.34);
+  /* Three text levels; --text-3 still reaches 4.5:1 on --surface-3, the
+     darkest ground text sits on. */
   --text: #1d1d20;
-  --text-2: #52525b;
-  --text-3: #6e6e78;
-  --track: rgba(0, 0, 0, 0.07);
-  --switch-off: #d6d6dc;
-  --backdrop: rgba(30, 30, 34, 0.4);
-  --focus: rgba(0, 0, 0, 0.45);
+  --text-2: #595960;
+  --text-3: #67676e;
+  --track: #efeff2;
+  --switch-off: #d6d6db;
+  /* Pulse's veil behind a dialog: black at 30 % (50 % in dark), blurred. */
+  --backdrop: rgba(0, 0, 0, 0.3);
+  --focus: #7e7f86;
   --selection: rgba(37, 99, 235, 0.18);
+  /* DS's cards lie flat: a hairline, no shadow. Menus and dialogs, which
+     float over the page, keep theirs. */
+  --shadow-card: none;
+  --shadow-menu: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1);
+  --shadow-dialog: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
   /* Status colours are text colours: one step deeper than the usual 600
-     shades so they keep 4.5:1 on white, on --surface-2 and on their own
-     pill tint. Bars keep the brighter shades through the -fill tokens. */
+     shades so they keep 4.5:1 on white, on --surface-3 and on their own
+     pill tint. Bars and dots take Beszel's brighter shades below. */
   --ok: #15793a;
   --warn: #ad4f08;
   --crit: #b91c1c;
   --info: #1d4ed8;
-  --bar: #22a06b;
-  --warn-fill: #d97706;
-  /* 80–90 %, between the warning and the critical shade of each theme. */
-  --high-fill: #ea580c;
-  --crit-fill: #dc2626;
+  /* Beszel's meter steps: under 70 %, 70–80 %, 80–90 %, 90 % and over; the
+     same in both themes, like the status dots. */
+  --bar: #3db866;
+  --warn-fill: #f0b100;
+  --high-fill: #ff6900;
+  --crit-fill: #fb2c36;
+  --dot-on: #3db866;
+  --dot-off: #fb2c36;
+  --dot-wait: #a3a3a3;
   /* Fill for white-on-red controls. The dark theme lightens --crit so red
      text reads on a dark surface, which leaves white text on it at 2.8:1. */
   --crit-solid: #dc2626;
-  /* Translucent status tints behind status-coloured text (pills, icon
-     tiles): the same in both themes, since they take the surface's shade. */
+  /* Translucent status tints behind status-coloured text (pills, chips,
+     icon tiles): the same in both themes, since they take the surface's
+     shade. */
   --ok-tint: rgba(22, 163, 74, 0.1);
   --warn-tint: rgba(217, 119, 6, 0.12);
-  --crit-tint: rgba(220, 38, 38, 0.12);
+  --crit-tint: rgba(239, 68, 68, 0.1);
   --info-tint: rgba(37, 99, 235, 0.1);
   /* TCPing lines, one per target in this order. A categorical palette checked
      for colour-blind separation (no two neighbours alike in any common colour
      blindness), with its own steps for the dark surface. Green and red come
-     last: they read as status. The target cards carry each name and value,
-     so no line has to be told apart by colour alone. */
+     last: they read as status. The legend under the chart carries each name
+     and value, so no line has to be told apart by colour alone. */
   --series-1: #2a78d6;
   --series-2: #eb6834;
   --series-3: #1baf7a;
@@ -81,31 +129,39 @@
 @media screen {
   html.dark {
     color-scheme: dark;
-    --border-soft: rgba(255, 255, 255, 0.045);
-    --bg: #121214;
-    --surface: #18191b;
-    --surface-solid: #18191b;
-    --surface-2: #202124;
-    --surface-3: #2a2b2f;
-    --border: rgba(255, 255, 255, 0.07);
-    --border-strong: rgba(255, 255, 255, 0.14);
+    --bg: #161718;
+    --field: #161718;
+    --surface: #191a1b;
+    --surface-solid: #191a1b;
+    --popover: #161718;
+    --surface-2: rgba(34, 35, 38, 0.6);
+    --surface-3: #27282b;
+    --head: #1f2023;
+    --card-head: rgba(39, 40, 43, 0.3);
+    --card-line: #2a2b2e;
+    --accent: rgba(40, 41, 44, 0.7);
+    --accent-strong: rgba(40, 41, 44, 0.7);
+    --chip: rgba(255, 255, 255, 0.06);
+    --border: #2a2b2e;
+    --border-strong: #2a2b2e;
+    --border-card: rgba(42, 43, 46, 0.6);
+    --border-soft: rgba(42, 43, 46, 0.6);
     --scroll-thumb: rgba(255, 255, 255, 0.18);
     --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
-    --text: #e8e8ea;
-    --text-2: #a5a5ad;
-    --text-3: #878790;
-    --track: rgba(255, 255, 255, 0.09);
-    --switch-off: #3a3a3f;
-    --backdrop: rgba(0, 0, 0, 0.55);
-    --focus: rgba(255, 255, 255, 0.5);
+    --text: #f5f5f5;
+    --text-2: #a8aaae;
+    --text-3: #8f9195;
+    --track: #27282b;
+    --switch-off: #3a3b3f;
+    --backdrop: rgba(0, 0, 0, 0.5);
+    --focus: #cacbce;
+    --shadow-card: none;
+    --shadow-menu: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.1);
     --ok: #4ade80;
     --warn: #fbbf24;
     --crit: #f87171;
     --info: #60a5fa;
-    --bar: #34c27a;
-    --warn-fill: #fbbf24;
-    --high-fill: #fb923c;
-    --crit-fill: #f87171;
+    --crit-tint: rgba(248, 113, 113, 0.15);
     --selection: rgba(96, 165, 250, 0.3);
     --series-1: #3987e5;
     --series-2: #d95926;
@@ -130,14 +186,21 @@
 html {
   background: var(--bg);
   -webkit-text-size-adjust: 100%;
+  /* As Beszel: the scrollbar's room is kept when the page is too short to
+     scroll, so nothing moves sideways when the list fills in or a filter
+     leaves a few rows (classic scrollbars; overlay ones take no room). */
+  scrollbar-gutter: stable;
 }
 
 body {
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
+  /* As Beszel: no contextual alternates (Inter turns "->" into an arrow and
+     shifts glyphs around an "x" between digits). */
+  font-variant-ligatures: no-contextual;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   min-height: 100vh;
@@ -216,49 +279,62 @@ html.kb :focus-visible {
 .section-title {
   display: flex;
   align-items: baseline;
-  gap: 6px;
-  font-size: 13px;
+  gap: 8px;
+  font-size: 16px;
   font-weight: 600;
+  line-height: 24px;
   color: var(--text);
-  margin-bottom: 8px;
+  margin-bottom: 12px;
 }
 .section-title .n {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
   color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
 .section-title svg {
   display: none;
 }
 
-/* The page's side gutter. With viewport-fit=cover a phone held sideways draws
-   the page under its notch and round corners: there the gutter grows to the
-   safe area. The footer clears the home indicator of an installed web app. */
+/* The page's side gutter, 16 px at every width as in Pulse. With
+   viewport-fit=cover a phone held sideways draws the page under its notch
+   and round corners: there the gutter grows to the safe area. */
 .page-x {
   padding-left: max(16px, env(safe-area-inset-left, 0px));
   padding-right: max(16px, env(safe-area-inset-right, 0px));
 }
-@media (min-width: 640px) {
-  .page-x {
-    padding-left: max(24px, env(safe-area-inset-left, 0px));
-    padding-right: max(24px, env(safe-area-inset-right, 0px));
-  }
+/* The top bar, the content card and the footer share one width. */
+.page-w {
+  width: 100%;
+  max-width: 1568px;
+  margin-left: auto;
+  margin-right: auto;
 }
+.page-main {
+  padding-top: 16px;
+  padding-bottom: 16px;
+}
+/* The footer clears the home indicator of an installed web app. */
 .page-foot {
-  padding-top: 24px;
-  padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  padding-top: 13px;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* ============================================================
    Surfaces
    ============================================================ */
+/* Pulse's cards: the top bar, the content card, a chart card. */
 .card,
 .card-flat {
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
 }
-.subcard {
+/* A box inside a card (the table, the admin list): Beszel's border, no
+   shadow, the control radius. */
+.subcard,
+.frame {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -267,40 +343,52 @@ html.kb :focus-visible {
 /* ============================================================
    Controls
    ============================================================ */
+/* Beszel's outline button: the page's ground, the hairline border, its
+   accent under the pointer. 36 px in rows and boxes, 40 px (.btn-lg) beside
+   the fields of a toolbar and at the foot of a dialog. */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 12px;
+  height: 36px;
+  padding: 0 14px;
   border-radius: var(--radius);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
-  line-height: 1;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
+  line-height: 20px;
+  border: 1px solid var(--border);
+  background: var(--field);
   color: var(--text);
   white-space: nowrap;
   cursor: pointer;
   user-select: none;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }
 /* Hover styles only where there is a pointer that hovers: on a touch screen a
    tapped control would otherwise keep its hover shade until the next tap. */
 @media (hover: hover) {
-  .btn:hover {
-    background: var(--surface-2);
+  .btn:hover,
+  .btn[aria-expanded='true'] {
+    background: var(--accent);
   }
 }
 .btn:disabled {
   opacity: 0.5;
   pointer-events: none;
 }
+/* DS's controls are 36 px on a desk (Pulse's are 40): a console's density.
+   A finger gets 40 px (below). */
+.btn-lg {
+  height: 36px;
+}
 .btn-sm {
-  height: 28px;
-  padding: 0 10px;
-  font-size: 12px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+.btn svg {
+  flex-shrink: 0;
 }
 .btn-primary {
   background: var(--text);
@@ -310,7 +398,7 @@ html.kb :focus-visible {
 @media (hover: hover) {
   .btn-primary:hover {
     background: var(--text);
-    opacity: 0.88;
+    opacity: 0.9;
   }
 }
 .btn-danger {
@@ -321,7 +409,7 @@ html.kb :focus-visible {
 @media (hover: hover) {
   .btn-danger:hover {
     background: var(--crit-solid);
-    opacity: 0.88;
+    opacity: 0.9;
   }
 }
 .btn-warn {
@@ -342,16 +430,16 @@ html.kb :focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   border-radius: var(--radius);
   color: var(--text-2);
   cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 @media (hover: hover) {
   .icon-btn:hover {
-    background: var(--surface-2);
+    background: var(--accent);
     color: var(--text);
   }
 }
@@ -369,36 +457,45 @@ html.kb :focus-visible {
 .is-copied,
 .is-copied .i-check { color: var(--ok); }
 
+/* Beszel's input: 40 px, the control radius, the hairline border and the
+   page's ground, a step below the card it sits in. */
 .input,
 .textarea,
 .select {
   width: 100%;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
+  background: var(--field);
+  border: 1px solid var(--border);
   border-radius: var(--radius);
   color: var(--text);
-  font-size: 13px;
-  padding: 0 10px;
-  height: 32px;
+  font-size: 14px;
+  padding: 0 12px;
+  height: 36px;
   outline: none;
-  transition: border-color 0.12s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+@media (pointer: coarse) {
+  .btn-lg,
+  .input,
+  .select {
+    height: 40px;
+  }
 }
 .textarea {
   height: auto;
-  padding: 8px 10px;
-  line-height: 1.5;
+  padding: 8px 12px;
+  line-height: 1.6;
   resize: vertical;
   font-family: var(--font-mono);
   font-size: 12px;
 }
 .input::placeholder,
 .textarea::placeholder {
-  color: var(--text-3);
+  color: var(--text-2);
 }
 .input:focus,
 .textarea:focus,
 .select:focus {
-  border-color: var(--text-2);
+  border-color: var(--focus);
 }
 .input[readonly] {
   color: var(--text-2);
@@ -410,14 +507,14 @@ html.kb :focus-visible {
 }
 /* A field the browser filled in (a saved password) keeps the theme's colours
    instead of the browser's own blue or yellow tint. The inset shadow covers
-   that tint, so it has to be opaque: the solid surface, also in glass mode. */
+   that tint, so it has to be opaque: the field's own ground. */
 .input:-webkit-autofill,
 .input:-webkit-autofill:hover,
 .input:-webkit-autofill:focus {
   -webkit-text-fill-color: var(--text);
   caret-color: var(--text);
-  -webkit-box-shadow: 0 0 0 100px var(--surface-solid) inset;
-  box-shadow: 0 0 0 100px var(--surface-solid) inset;
+  -webkit-box-shadow: 0 0 0 100px var(--field) inset;
+  box-shadow: 0 0 0 100px var(--field) inset;
   filter: none;
 }
 /* A field a message is about (set by the page, cleared when it is edited). */
@@ -426,21 +523,46 @@ html.kb :focus-visible {
   border-color: var(--crit);
 }
 .input-sm {
-  height: 30px;
-  font-size: 12px;
+  height: 36px;
+  font-size: 13px;
+}
+/* A native select dressed as the input: the system's own arrow gives way to
+   the icon set's caret, which takes the text colour in either theme. The
+   list it opens stays the system's (keyboard and screen reader included). */
+.select-wrap {
+  position: relative;
+  min-width: 0;
+}
+.select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 32px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.select-caret {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  color: var(--text-3);
+  pointer-events: none;
 }
 .field-label {
   display: block;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
+  line-height: 20px;
   color: var(--text);
   margin-bottom: 6px;
 }
 .field-hint {
   font-size: 12px;
-  color: var(--text-3);
+  color: var(--text-2);
   margin-top: 6px;
-  line-height: 1.5;
+  line-height: 18px;
+  text-wrap: pretty;
 }
 .field-error,
 .field-hint.is-error {
@@ -509,30 +631,36 @@ html.kb .switch input:focus-visible + span {
 .setting-row:first-child {
   border-top: 0;
 }
+/* A switch's name and its note read like a field's label and hint. */
 .setting-title {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
+  line-height: 20px;
   color: var(--text);
 }
 .setting-desc {
   font-size: 12px;
-  color: var(--text-3);
+  line-height: 18px;
+  color: var(--text-2);
   margin-top: 2px;
+  text-wrap: pretty;
 }
 
 /* ============================================================
    Small semantic pieces
    ============================================================ */
+/* Pulse's tags and pills: 12 px medium type on a quiet fill, the small
+   radius. */
 .pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-size: 12px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 16px;
   white-space: nowrap;
-  padding: 3px 7px;
-  border-radius: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-2);
 }
 .pill svg {
@@ -541,25 +669,26 @@ html.kb .switch input:focus-visible + span {
 .pill-sm {
   padding: 2px 6px;
 }
-.pill-neutral { background: var(--surface-2); }
+.pill-neutral { background: var(--chip); }
 .pill-ok { color: var(--ok); background: var(--ok-tint); }
 .pill-warn { color: var(--warn); background: var(--warn-tint); }
 .pill-crit { color: var(--crit); background: var(--crit-tint); }
 .pill-info { color: var(--info); background: var(--info-tint); }
-.pill-violet { color: var(--text-2); background: var(--surface-2); }
-.pill-unknown { color: var(--text-3); background: var(--surface-2); }
+.pill-violet { color: var(--text-2); background: var(--chip); }
+.pill-unknown { color: var(--text-3); background: var(--chip); }
 
 .tag {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   height: 20px;
-  padding: 0 6px;
-  border-radius: 5px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
-  background: var(--surface-2);
+  background: var(--chip);
   color: var(--text-2);
   /* Never wider than its row: a long tag truncates on a phone instead of
      poking out of the admin card. */
@@ -575,27 +704,31 @@ html.kb .switch input:focus-visible + span {
   text-overflow: ellipsis;
   line-height: normal;
 }
-.tag svg {
-  opacity: 0.7;
-}
-.tag-gradient {
-  color: #fff;
-  font-weight: 500;
-}
-.tag-live {
-  font-variant-numeric: tabular-nums;
-}
 
+/* Status dots: Beszel's green, red and grey (a host still waiting for its
+   agent). The state is always written next to them or in their label. */
 .dot {
   display: inline-block;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 999px;
   flex-shrink: 0;
 }
-.dot-online { background: var(--ok); }
-.dot-offline { background: var(--crit); }
+.dot-online { background: var(--dot-on); }
+.dot-offline { background: var(--dot-off); }
+.dot-wait { background: var(--dot-wait); }
+/* A server's status lamp: lit, with a faint ring of its own colour, as an
+   LED on a front panel; a host waiting for its agent is an unlit grey. */
+.dot-online,
+.dot-offline {
+  box-shadow: 0 0 0 3px var(--lamp-ring, transparent);
+}
+.dot-online { --lamp-ring: rgba(61, 184, 102, 0.18); }
+.dot-offline { --lamp-ring: rgba(251, 44, 54, 0.16); }
 
+/* A reading and its bar: the figure in a fixed slot, then a bar that fills
+   the rest of the column. Beszel's four colour steps, in DS's slim bar: a
+   6 px pill whose fill is rounded at its end too. */
 .meter {
   display: flex;
   align-items: center;
@@ -603,19 +736,28 @@ html.kb .switch input:focus-visible + span {
   min-width: 0;
 }
 .meter-val {
-  width: 42px;
+  width: 48px;
   flex-shrink: 0;
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 20px;
   color: var(--text);
-  text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* In the table the figure stands against its bar, right-aligned: the
+   decimal points line up down a column and every figure is the same
+   distance from its bar. (A card is a list of lines and keeps its figures
+   left-aligned with the other values; a phone row sets its own.) */
+@media (min-width: 640px) {
+  #monitor-root:not(.layout-cards) .srv-row .meter-val {
+    text-align: right;
+  }
 }
 .meter-track {
   position: relative;
   flex: 1;
-  min-width: 40px;
-  max-width: 120px;
-  height: 4px;
+  min-width: 32px;
+  height: 6px;
   border-radius: 999px;
   background: var(--track);
   overflow: hidden;
@@ -623,8 +765,12 @@ html.kb .switch input:focus-visible + span {
 .meter-fill {
   position: absolute;
   inset: 0 auto 0 0;
-  border-radius: 999px;
-  transition: width 0.5s ease, background-color 0.3s ease;
+  border-radius: inherit;
+  transition: width 0.15s ease;
+}
+/* A step of under five points just changes (row.ts). */
+.meter-fill.no-ease {
+  transition: none;
 }
 .fill-ok { background: var(--bar); }
 .fill-mid { background: var(--warn-fill); }
@@ -632,30 +778,34 @@ html.kb .switch input:focus-visible + span {
 .fill-crit { background: var(--crit-fill); }
 .fill-off { background: var(--text-3); opacity: 0.4; }
 .bigmeter-track {
-  height: 4px;
+  height: 8px;
   border-radius: 999px;
   background: var(--track);
   overflow: hidden;
   position: relative;
 }
 
-/* Tabs: underline style */
+/* Beszel's tabs: a segmented row on a quiet ground, the chosen tab on the
+   page's ground with a soft shadow. A row too long for its box scrolls
+   sideways (no scrollbar). */
 .tabs {
   display: flex;
-  gap: 20px;
-  border-bottom: 1px solid var(--border);
+  width: max-content;
+  max-width: 100%;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius);
+  background: var(--surface-3);
   overflow-x: auto;
 }
 .tabs,
 .modal-body,
-.dtable-scroll,
-.tp-targets {
+.dtable-scroll {
   scrollbar-width: none;
 }
 .tabs::-webkit-scrollbar,
 .modal-body::-webkit-scrollbar,
-.dtable-scroll::-webkit-scrollbar,
-.tp-targets::-webkit-scrollbar {
+.dtable-scroll::-webkit-scrollbar {
   display: none;
 }
 
@@ -696,8 +846,8 @@ html.kb .switch input:focus-visible + span {
   gap: 8px;
 }
 .target-row .t-remove {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   padding: 0;
 }
 @media (max-width: 639px) {
@@ -715,78 +865,220 @@ html.kb .switch input:focus-visible + span {
   }
 }
 
-/* TCPing panel */
-.tp-targets {
+/* Alert settings. The two short fields (the offline time, the language)
+   share a line from 640 px. Each channel is a box: its kind, name, switch
+   and remove button on the first line, then the kind's own fields, then the
+   test button with what the test returned. On a phone the name moves under
+   the kind. */
+.al-pair {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 8px;
+  gap: 16px;
 }
-/* A button centres its content vertically: pin it to the top instead.
-   Browsers also start-align a button's items, which lets a long name run
-   past the card: stretch them so the name truncates at the card's edge. */
-.tp-target {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-start;
-  align-items: stretch;
-  text-align: left;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  cursor: pointer;
-  min-width: 0;
-  transition: border-color 0.12s ease, background-color 0.12s ease;
-}
-@media (hover: hover) {
-  .tp-target:hover {
-    background: var(--surface-2);
+@media (min-width: 640px) {
+  .al-pair {
+    grid-template-columns: 1fr 1fr;
   }
 }
-.tp-target[aria-pressed='true'] {
-  border-color: var(--text);
-}
-.tp-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text);
-  min-width: 0;
-}
-/* Label over value in three fixed columns: a card is the same height before
-   and after its history arrives, in either language and with any value. */
-.tp-stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 10px;
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--text-3);
-}
-.tp-stats > span {
+.al-ch {
   display: flex;
   flex-direction: column;
-  min-width: 0;
+  gap: 12px;
+  padding: 12px;
 }
-.tp-stats > span > * {
+.al-ch-head {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr) auto auto;
+  grid-template-areas: 'type name enable remove';
+  align-items: center;
+  gap: 8px;
+}
+.al-ch-head > .al-type { grid-area: type; }
+.al-ch-head > .al-name { grid-area: name; }
+.al-ch-head > .al-enable { grid-area: enable; }
+.al-ch-head > .al-remove { grid-area: remove; }
+@media (max-width: 639px) {
+  .al-ch-head {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: 'type enable remove' 'name name name';
+  }
+}
+.al-enable {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.al-remove {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+}
+.al-ch-fields {
+  display: grid;
+  gap: 12px;
+}
+@media (min-width: 640px) {
+  .al-ch-fields {
+    grid-template-columns: 1fr 1fr;
+  }
+  .al-ch-fields > .is-full {
+    grid-column: 1 / -1;
+  }
+}
+.al-ch-fields .field-label {
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+.al-ch-fields .field-hint {
+  margin-top: 4px;
+}
+.al-ch-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.al-ch-foot > .btn {
+  flex-shrink: 0;
+}
+/* What the last test returned, beside its button: one or two lines. */
+.al-result {
+  min-width: 0;
+  padding-top: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.al-result.is-ok { color: var(--ok); }
+.al-result.is-err { color: var(--crit); }
+
+/* TCPing: Pulse's chart card. The title and its line on the left, the
+   range button on the right; the chart; under it a legend that names each
+   line with its average and loss over the range (the loss only when there
+   is some), centred, a key picking its line. */
+.tp-card {
+  padding: 16px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.tp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.tp-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--text);
+}
+.tp-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 16px;
+  color: var(--text-2);
+}
+.tp-range-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 16px;
+  color: var(--text);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.tp-range-btn svg {
+  flex-shrink: 0;
+}
+@media (hover: hover) {
+  .tp-range-btn:hover {
+    background: var(--accent);
+  }
+}
+.tp-range-btn[aria-expanded='true'] {
+  background: var(--accent);
+}
+.tp-range-menu {
+  min-width: 144px;
+}
+/* Empty until the history is in (tcping.ts): one row of keys is held. */
+.tp-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  min-height: 20px;
+  margin-top: 8px;
+}
+.tp-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.tp-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.tp-key-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tp-stats b {
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 500;
+.tp-key-val {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+@media (hover: hover) {
+  .tp-key:hover {
+    background: var(--accent);
+    color: var(--text);
+  }
+}
+.tp-key[aria-pressed='true'] {
+  background: var(--chip);
+  color: var(--text);
+}
+/* A finger needs more than the 20 px of a key. */
+@media (pointer: coarse) {
+  .tp-legend {
+    min-height: 32px;
+  }
+  .tp-key {
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+}
+/* The chart: 200 px, as Pulse's. */
 .tp-frame {
   position: relative;
-  height: 260px;
-  padding: 8px 4px 4px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  height: 200px;
 }
 .tp-status {
   position: absolute;
@@ -894,39 +1186,51 @@ html.kb .switch input:focus-visible + span {
   color: var(--warn);
 }
 @media (max-width: 639px) {
+  .tp-card {
+    padding: 12px;
+  }
   .tp-frame {
-    height: 220px;
+    height: 180px;
   }
 }
 .tab {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 8px 0 9px;
-  margin-bottom: -1px;
-  font-size: 13px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
   font-weight: 500;
+  line-height: 20px;
   color: var(--text-2);
-  border-bottom: 2px solid transparent;
   white-space: nowrap;
   cursor: pointer;
-  transition: color 0.12s ease;
+  transition: color 0.15s ease, background-color 0.15s ease;
 }
 .tab svg {
   display: none;
 }
 @media (hover: hover) {
-  .tab:hover {
+  .tab:not([aria-selected='true']):hover {
     color: var(--text);
   }
 }
 .tab[aria-selected='true'] {
+  background: var(--bg);
   color: var(--text);
-  border-bottom-color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  cursor: default;
+}
+html.kb .tab:focus-visible {
+  outline-offset: -2px;
 }
 .tab .count {
   font-size: 12px;
+  font-weight: 400;
   color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
 .tab .count.is-crit {
   color: var(--crit);
@@ -953,46 +1257,118 @@ html.kb .switch input:focus-visible + span {
   border-color: var(--text);
 }
 
-/* Dropdown menu */
+/* Beszel's dropdown: the popover ground (white in light, the page's ground in
+   dark), the hairline border, a soft shadow; a label in the text colour with
+   a separator under it; items with their mark in a 32 px gutter, Beszel's
+   accent under the pointer and on the keyboard's item. It comes in over
+   150 ms, from 95 % and 8 px above, grown from its button's corner. */
 .menu {
   position: absolute;
   right: 0;
   top: calc(100% + 4px);
-  min-width: 180px;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
+  min-width: 192px;
+  background: var(--popover);
+  border: 1px solid var(--border);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-menu);
   padding: 4px;
   z-index: 40;
+  transform-origin: top right;
 }
-/* At the foot of the login card the menu opens upwards. */
+.menu:not([hidden]) {
+  animation: menu-in 0.15s ease;
+}
+@keyframes menu-in {
+  from { opacity: 0; transform: translateY(-8px) scale(0.95); }
+}
+/* At the foot of the sign-in card the theme menu opens upwards. */
 .menu-up {
   top: auto;
   bottom: calc(100% + 4px);
+  transform-origin: bottom right;
+}
+.menu-up:not([hidden]) {
+  animation-name: menu-in-up;
+}
+@keyframes menu-in-up {
+  from { opacity: 0; transform: translateY(8px) scale(0.95); }
 }
 .menu-label {
-  padding: 6px 10px 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px 6px;
+  margin: 0 -4px 4px;
+  border-bottom: 1px solid var(--border-soft);
   font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
   color: var(--text-3);
 }
 .menu-item {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 8px;
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 6px;
-  font-size: 13px;
+  padding: 6px 10px 6px 32px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  line-height: 20px;
+  text-align: left;
   color: var(--text);
   cursor: pointer;
 }
-@media (hover: hover) {
-  .menu-item:hover {
-    background: var(--surface-2);
+/* The tick or dot of the chosen item, in the gutter. */
+.menu-item .mark {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: currentColor;
+}
+/* A choice that is not made hides its mark (a tick, a dot or an arrow). */
+.menu-item[aria-checked='false'] > .mark {
+  visibility: hidden;
+}
+.mark-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+/* An item with its own icon (the admin page's settings menu) has no gutter. */
+.menu-item.has-icon {
+  padding-left: 10px;
+  gap: 10px;
+}
+.menu-item.has-icon svg {
+  flex-shrink: 0;
+}
+/* 32 px items on a desk, 36 px under a finger. */
+@media (pointer: coarse) {
+  .menu-item {
+    padding-top: 8px;
+    padding-bottom: 8px;
   }
 }
-.menu-item[aria-checked='true'] {
-  font-weight: 500;
+.menu-sep {
+  height: 1px;
+  margin: 4px -4px;
+  background: var(--border-soft);
+}
+@media (hover: hover) {
+  .menu-item:hover {
+    background: var(--accent);
+  }
+}
+.menu-item:focus-visible {
+  background: var(--accent);
 }
 /* ↑/↓ move between the choices: the ring stays inside the menu. */
 html.kb .menu-item:focus-visible {
@@ -1006,8 +1382,18 @@ html.i18n-pending [data-i18n] {
 }
 
 /* ============================================================
-   Overview strip
+   Dashboard: DS's overview strip, then the list card with its head
    ============================================================ */
+.dash-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+/* DS's four tiles in one flat card: hairlines between them, the label with
+   its icon, the figure, a muted line of detail. A tile that filters the list
+   is marked like a chosen tab; "total" is the resting state and has no
+   mark. Every tile has its full height from the start (the detail line keeps
+   its room while empty), so the list never moves when the figures arrive. */
 .stat-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1016,120 +1402,453 @@ html.i18n-pending [data-i18n] {
 .stat {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 2px;
   width: 100%; /* buttons do not stretch to their grid track by default */
-  overflow: hidden;
-  padding: 14px var(--card-pad);
+  min-width: 0;
+  /* 24 px in, as the top bar and the list card: one left edge down the page. */
+  padding: 14px 24px;
+  border-left: 1px solid var(--border-soft);
   text-align: left;
   cursor: pointer;
-  border-left: 1px solid var(--border-soft);
-  min-width: 0;
-  transition: background-color 0.12s ease;
+  transition: background-color 0.15s ease;
 }
 .stat:first-child {
   border-left: 0;
 }
 @media (hover: hover) {
   .stat:hover {
-    background: var(--surface-2);
+    background: var(--accent);
   }
 }
-/* A tile that filters the list is marked like a selected tab; "all" is the
-   resting state and carries no mark. */
 .stat[aria-pressed='true']:not([data-filter='all']) {
-  background: var(--surface-2);
+  background: var(--accent);
   box-shadow: inset 0 -2px 0 var(--text);
 }
-.stat-head {
-  font-size: 12px;
-  color: var(--text-2);
+html.kb .stat:focus-visible {
+  outline-offset: -2px;
 }
-.stat-icon {
-  display: none;
+.stat-head {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--text-2);
+  white-space: nowrap;
 }
 .stat-value {
-  font-size: 22px;
+  font-size: 24px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 32px;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 .stat.tone-crit .stat-value.is-nonzero { color: var(--crit); }
 .stat.tone-warn .stat-value.is-nonzero { color: var(--warn); }
-/* Up to two lines rather than a one-line cut: the fleet breakdown and long
-   server names wrap on narrow tiles; the full text is also the tooltip. */
+/* One line on a wide tile (the full text is the tooltip); two below
+   1280 px, where the fleet's breakdown wraps between its parts (.seps). */
 .stat-sub {
+  height: 16px;
   font-size: 12px;
+  line-height: 16px;
   color: var(--text-3);
-  min-height: 18px;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   overflow: hidden;
-  overflow-wrap: anywhere;
-  word-break: keep-all; /* no break inside 等待探针; breaks fall at the separators */
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-/* A breakdown of parts wraps between them (.seps) and shows every part. */
 .stat-sub.is-parts {
-  display: block;
+  white-space: normal;
 }
-@media (max-width: 767px) {
-  .stat-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 1279px) {
+  .stat-sub {
+    height: 32px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: keep-all; /* no break inside 等待接入; breaks fall at the separators */
   }
-  .stat:nth-child(3) {
-    border-left: 0;
+  /* A long server name ends in an ellipsis on its second line. */
+  .stat-sub:not(.is-parts) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
   }
-  .stat:nth-child(n + 3) {
-    border-top: 1px solid var(--border);
-  }
+}
+@media (max-width: 1023px) {
   .stat {
     padding-top: 12px;
     padding-bottom: 12px;
   }
 }
+@media (max-width: 639px) {
+  .stat-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  /* 12 px in, as the list card and the top bar on a phone. */
+  .stat {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .stat:nth-child(3) {
+    border-left: 0;
+  }
+  .stat:nth-child(n + 3) {
+    border-top: 1px solid var(--border-soft);
+  }
+  .stat-value {
+    font-size: 20px;
+    line-height: 28px;
+  }
+}
+@media (max-width: 639px) {
+  .dash-stack {
+    gap: 12px;
+  }
+}
+
+/* The list card (Pulse's #monitor-root): 24 px inside, less on phones. Its
+   head is DS's: a short title on the left, the filter and the view button
+   on the right, on one line down to a phone. */
+.dash-card {
+  padding: 24px;
+}
+@media (max-width: 639px) {
+  .dash-card {
+    padding: 16px 12px;
+  }
+}
+.dash-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-bottom: 16px;
+}
+@media (max-width: 639px) {
+  .dash-head {
+    margin-bottom: 12px;
+  }
+}
+.dash-heading {
+  min-width: 0;
+}
+.dash-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--text);
+}
+/* The admin's count and hint under its title. */
+.dash-desc {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-3);
+  text-wrap: pretty;
+}
+
+/* Filter and view button, as in Beszel: one height, radius, border and
+   ground. They stay on the title's line down to a 360 px phone, the filter
+   taking what room there is up to 272 px. The admin's buttons take a row of
+   their own under its title and count below 900 px. */
+.list-toolbar {
+  display: flex;
+  /* A basis of its own (filter 160 + gap + button), not its content's
+     width, so it joins the title's line wherever 208 px are left. */
+  flex: 1 1 208px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+.filter-box {
+  position: relative;
+  flex: 1 1 160px;
+  max-width: 272px;
+  min-width: 0;
+}
+@media (max-width: 899px) {
+  .admin-toolbar {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+}
+#system-filter-input {
+  padding-left: 16px;
+  padding-right: 40px;
+}
+/* The filter has its own clear button: not the browser's as well. */
+#system-filter-input::-webkit-search-cancel-button,
+#system-filter-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+/* The shortcut that focuses the filter (Ctrl K, ⌘K on a Mac, or /), shown in
+   the empty filter on a desktop, gone while it has focus or text. */
+#system-filter-kbd {
+  display: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  #system-filter-input:placeholder-shown:not(:focus) ~ #system-filter-kbd {
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    gap: 4px;
+    pointer-events: none;
+  }
+}
+#system-filter-kbd kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font: 500 10px/1 var(--font-mono);
+}
+.filter-clear {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .filter-clear:hover {
+    background: var(--accent);
+    color: var(--text);
+  }
+}
+html.kb .filter-clear:focus-visible {
+  outline-offset: -2px;
+}
+/* A square outline button with one icon (the view menu's). */
+.btn-icon {
+  width: 40px;
+  padding: 0;
+}
+.btn-icon svg {
+  opacity: 0.8;
+}
+
+/* The view menu: layout, status, sort and visible fields. Under 768 px a
+   narrow column of a fixed height that scrolls; from 768 px the four parts
+   side by side at their own height. It stays open while choices are made. */
+.view-menu {
+  width: max-content;
+  min-width: 192px;
+  max-width: calc(100vw - 32px);
+  height: 288px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.view-menu-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.view-menu-section {
+  min-width: 0;
+  padding: 0 4px 4px;
+}
+@media (min-width: 768px) {
+  .view-menu {
+    width: min(92vw, 640px);
+    height: auto;
+    max-height: min(70vh, 600px);
+  }
+  .view-menu-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .view-menu-section + .view-menu-section {
+    border-left: 1px solid var(--border);
+  }
+}
+@media (max-width: 767px) {
+  .view-menu-section + .view-menu-section {
+    margin-top: 2px;
+    padding-top: 2px;
+    border-top: 1px solid var(--border);
+  }
+}
+.view-menu .menu-item > span:not(.mark):not(.menu-count) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.view-menu .vm-icon {
+  display: inline-flex;
+  flex: none;
+  opacity: 0.8;
+}
+.menu-count {
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
 
 /* ============================================================
    Server table
    ============================================================ */
-/* Uptime is 84 px: room for the longest offline label ("离线 23 小时",
-   "Offline 365d") with the same air before the flag as elsewhere in the row. */
+/* The table's box: Beszel's border on the card's ground. Not clipped
+   (overflow would cut the keyboard ring): the heading row and the last row
+   round their own corners instead. */
+.srv-frame {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+/* One track per column. A column the view menu hides, or that the width
+   leaves out, sets its track to nothing (an empty value: the next track
+   moves up) and its cells to display: none. Who and where a host is comes
+   first and compact (its flag and its system's mark, each named by its
+   tooltip), then its hardware health and the readings; the network rates
+   take two short lines, so rows are 48 px. */
 .srv-table {
-  --cols: minmax(220px, 2.4fr) 92px 84px 56px minmax(100px, 1fr) minmax(100px, 1fr) minmax(100px, 1fr) minmax(170px, 1.3fr) 40px;
+  --t-name: minmax(180px, 2fr);
+  --t-loc: 64px;
+  --t-os: 44px;
+  --t-health: 84px;
+  --t-cpu: minmax(110px, 1.4fr);
+  --t-mem: minmax(110px, 1.4fr);
+  --t-disk: minmax(110px, 1.4fr);
+  --t-net: 100px;
+  --t-uptime: 80px;
+  --cols: var(--t-name) var(--t-loc) var(--t-os) var(--t-health) var(--t-cpu) var(--t-mem) var(--t-disk) var(--t-net) var(--t-uptime);
+  --row-x: 24px;
+}
+/* "LOCATION" and its sort arrow need a little more than "位置" (no more
+   weight than .srv-table, so the rules that leave the column out still win). */
+:where(html[lang='en']) .srv-table { --t-loc: 80px; }
+.hide-col-loc .srv-table { --t-loc: ; }
+.hide-col-health .srv-table { --t-health: ; }
+.hide-col-cpu .srv-table { --t-cpu: ; }
+.hide-col-mem .srv-table { --t-mem: ; }
+.hide-col-disk .srv-table { --t-disk: ; }
+.hide-col-net .srv-table { --t-net: ; }
+.hide-col-uptime .srv-table { --t-uptime: ; }
+.hide-col-os .srv-table { --t-os: ; }
+.hide-col-loc :is(.srv-head, .srv-row) > .c-loc,
+.hide-col-health :is(.srv-head, .srv-row) > .c-health,
+.hide-col-cpu :is(.srv-head, .srv-row) > .c-cpu,
+.hide-col-mem :is(.srv-head, .srv-row) > .c-mem,
+.hide-col-disk :is(.srv-head, .srv-row) > .c-disk,
+.hide-col-net :is(.srv-head, .srv-row) > .c-net,
+.hide-col-uptime :is(.srv-head, .srv-row) > .c-uptime,
+.hide-col-os :is(.srv-head, .srv-row) > .c-os {
+  display: none;
 }
 .srv-head,
 .srv-row {
   display: grid;
   grid-template-columns: var(--cols);
   align-items: center;
-  column-gap: 14px;
-  padding: 0 var(--card-pad);
+  column-gap: 12px;
+  padding: 0 var(--row-x);
 }
 .srv-head {
-  height: 36px;
+  height: 40px;
+  background: var(--head);
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
   font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
   color: var(--text-3);
-  border-bottom: 1px solid var(--border);
 }
 .srv-head > div {
   display: flex;
   align-items: center;
-  gap: 4px;
   min-width: 0;
-  white-space: nowrap;
 }
-.srv-head svg {
+/* Each column name sorts the list: an arrow follows the name under the
+   pointer and while the list is sorted by it. The button reaches 8 px past
+   its text on both sides, so the text lines up with the cells below. */
+.sort-h {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% + 16px);
+  height: 28px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.05s ease, color 0.05s ease;
+}
+.sort-h {
+  /* A button sets its text as written: the heading row's capitals (English) carry on into it. */
+  text-transform: inherit;
+}
+.sort-h > .sort-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sort-h svg {
+  flex: none;
+}
+.sort-h .sort-arrow {
   display: none;
+  flex: none;
+}
+.sort-h[data-active='true'] .sort-arrow {
+  display: inline-flex;
+}
+.sort-h[data-active='true'] {
+  color: var(--text);
+}
+@media (hover: hover) {
+  .sort-h:hover {
+    background: var(--accent);
+    color: var(--text);
+  }
+  .sort-h:hover .sort-arrow {
+    display: inline-flex;
+  }
+}
+#systems-body {
+  min-height: 0;
+}
+/* Shown only until the first snapshot, which the page waits up to a second
+   for before it appears (main.ts). */
+.srv-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px;
 }
 .srv-row {
-  min-height: 46px;
+  min-height: 48px;
+  padding-top: 8px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--border-soft);
+  font-size: 14px;
+  line-height: 20px;
   cursor: pointer;
   transition: background-color 0.1s ease;
 }
 .srv-row:last-child {
   border-bottom: 0;
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px);
 }
 @media (hover: hover) {
   .srv-row:hover {
@@ -1144,6 +1863,12 @@ html.i18n-pending [data-i18n] {
 .srv-row.is-offline .meter-val {
   color: var(--text-2);
 }
+.c-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 /* The name is the row's button for the keyboard and screen readers; a
    pointer opens the dialog anywhere on the row. */
 .srv-open {
@@ -1153,6 +1878,11 @@ html.i18n-pending [data-i18n] {
   flex: 0 1 auto;
   text-align: left;
   cursor: inherit;
+}
+.c-name > .copy-btn {
+  width: 20px;
+  height: 20px;
+  margin-left: -4px;
 }
 .srv-name {
   font-size: 14px;
@@ -1164,129 +1894,42 @@ html.i18n-pending [data-i18n] {
   min-width: 0;
   flex: 0 1 auto;
 }
-/* The keyboard ring goes round the whole row, as when the row itself took
-   focus (browsers without :has() ring the name). */
+/* The keyboard ring goes round the whole row, inside it (the rows touch the
+   table's border); browsers without :has() ring the name. */
 @supports selector(:has(*)) {
   html.kb .srv-open:focus-visible {
     outline: none;
   }
   html.kb .srv-row:has(.srv-open:focus-visible) {
     outline: 2px solid var(--focus);
-    outline-offset: 2px;
+    outline-offset: -2px;
   }
 }
 .cell-num {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .health-text {
-  font-size: 12px;
+  font-size: 13px;
   white-space: nowrap;
-}
-/* Network rates: one line on wide screens, stacked on tablets (below). */
-.net {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  white-space: nowrap;
-}
-.net-dir {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-}
-@media (min-width: 640px) and (max-width: 1023px) {
-  /* Two short lines instead of one long one: at tablet widths a pair of
-     busy rates on one line ran past the card edge. */
-  .net {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0;
-    line-height: 1.4;
-  }
 }
 .health-ok { color: var(--text-2); }
 .health-warn { color: var(--warn); }
 .health-crit { color: var(--crit); }
 .health-unknown { color: var(--text-3); }
-.copy-btn {
-  opacity: 0;
-  transition: opacity 0.1s ease;
-}
-.srv-row:hover .copy-btn,
-html.kb .copy-btn:focus-visible {
-  opacity: 1;
-}
-.os-icon,
-.flag-icon {
+/* A column's label inside its cell: hidden in the table, where the heading
+   names it (kept for screen readers, which do not tie headings to cells);
+   shown on phones and in the cards. */
+.m-label {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  line-height: 0;
-  flex-shrink: 0;
-}
-.flag-icon svg {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-/* OS marks are single-colour Simple Icons glyphs drawn in currentColor, so
-   they follow the theme like text instead of carrying brand colours that
-   vanish on one of the two backgrounds (a black Apple, the dark Debian red). */
-.os-icon { height: 16px; min-width: 16px; max-width: 16px; color: var(--text-2); }
-.os-icon svg { max-height: 100%; max-width: 100%; width: auto; height: auto; display: block; }
-.flag-icon { width: 22px; height: 22px; border-radius: 3px; overflow: hidden; }
-.c-chev {
-  display: none;
-}
-
-/* Narrower windows keep the table and drop columns in order of value:
-   OS glyph, then uptime and location, then network. Cards only on phones. */
-@media (max-width: 1279px) {
-  .srv-table {
-    --cols: minmax(180px, 2.2fr) 92px 84px 56px minmax(90px, 1fr) minmax(90px, 1fr) minmax(90px, 1fr) minmax(150px, 1.2fr);
-  }
-  .srv-head > .c-os,
-  .srv-row > .c-os {
-    display: none;
-  }
-}
-@media (max-width: 1023px) {
-  .srv-table {
-    --cols: minmax(160px, 2fr) 84px minmax(80px, 1fr) minmax(80px, 1fr) minmax(80px, 1fr) minmax(88px, 1fr);
-  }
-  .srv-head,
-  .srv-row {
-    column-gap: 12px;
-  }
-  .srv-head > .c-uptime,
-  .srv-row > .c-uptime,
-  .srv-head > .c-loc,
-  .srv-row > .c-loc {
-    display: none;
-  }
-}
-@media (max-width: 767px) {
-  .srv-table {
-    --cols: minmax(130px, 1.6fr) 76px minmax(72px, 1fr) minmax(72px, 1fr) minmax(72px, 1fr);
-  }
-  .srv-head > .c-net,
-  .srv-row > .c-net {
-    display: none;
-  }
-  .srv-row .meter-track {
-    max-width: none;
-  }
+  color: var(--text-2);
+  white-space: nowrap;
 }
 @media (min-width: 640px) {
-  .srv-row > .c-meta {
-    display: none;
-  }
-  /* The column headings name the readings on screen; for a screen reader,
-     which does not tie them to the cells, each reading keeps its label. */
-  .srv-row .m-label {
+  #monitor-root:not(.layout-cards) .srv-row .m-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1296,14 +1939,162 @@ html.kb .copy-btn:focus-visible {
     white-space: nowrap;
   }
 }
-@media (max-width: 639px) {
-  .srv-head {
+/* Network rates: down over up, two short lines that fit Beszel's row. */
+.net {
+  display: flex;
+  flex-direction: column;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.net-dir {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.net-dir > :first-child {
+  color: var(--text-3);
+}
+.srv-row > :is(.c-loc, .c-os) {
+  display: flex;
+  align-items: center;
+}
+.loc,
+.os {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.loc-text,
+.os-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+/* In a row (the table, a card, a phone row) the flag and the system's mark
+   stand alone: the tooltip names them, screen readers still read the name,
+   and the dialog's head spells them out. A location with no flag keeps its
+   name. */
+.srv-row .loc.has-flag .loc-text,
+.srv-row .os-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.copy-btn {
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+.srv-row:hover .copy-btn,
+html.kb .copy-btn:focus-visible {
+  opacity: 1;
+}
+/* Flags are pictures (the coats of arms are many colours); OS marks are
+   single-colour Simple Icons glyphs drawn in the text colour through a mask,
+   so a black Apple or a dark-red Debian never vanishes on one of the two
+   grounds. Both ship with the page (/icons). */
+.flag-icon {
+  display: block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+.os-icon {
+  display: inline-block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--text-2);
+  background-color: currentColor;
+  -webkit-mask: var(--glyph) center / contain no-repeat;
+  mask: var(--glyph) center / contain no-repeat;
+}
+.os-icon.is-generic {
+  background: none;
+  -webkit-mask: none;
+  mask: none;
+}
+.os-icon.is-generic svg {
+  display: block;
+}
+.c-chev {
+  display: none;
+}
+
+/* Narrower windows keep the table and leave columns out in order of value:
+   the uptime and the system's mark first, then the flag (all three are in
+   the dialog's head), then the network. The cards take every width; on
+   phones the table's rows are compact cards of their own. */
+@media (max-width: 1279px) {
+  .srv-table {
+    --t-name: minmax(150px, 1.8fr);
+    --t-cpu: minmax(100px, 1.4fr);
+    --t-mem: minmax(100px, 1.4fr);
+    --t-disk: minmax(100px, 1.4fr);
+    --t-uptime: ;
+    --t-os: ;
+  }
+  #monitor-root:not(.layout-cards) :is(.srv-head, .srv-row) > :is(.c-os, .c-uptime) {
     display: none;
   }
-  /* Card layout: name and health on the first line, then OS / location /
-     uptime, three compact meters (label and value on one line, bar below),
-     and the network rates. */
-  .srv-row {
+}
+@media (max-width: 1023px) {
+  .srv-table {
+    --t-name: minmax(140px, 1.8fr);
+    --t-cpu: minmax(88px, 1.4fr);
+    --t-mem: minmax(88px, 1.4fr);
+    --t-disk: minmax(88px, 1.4fr);
+    --t-net: 92px;
+    --t-loc: ;
+    --t-os: ;
+    --row-x: 16px;
+  }
+  #monitor-root:not(.layout-cards) :is(.srv-head, .srv-row) > :is(.c-loc, .c-os) {
+    display: none;
+  }
+  #monitor-root:not(.layout-cards) .srv-row {
+    font-size: 13px;
+  }
+  #monitor-root:not(.layout-cards) .srv-name {
+    font-size: 13px;
+  }
+  #monitor-root:not(.layout-cards) .meter-val {
+    width: 44px;
+  }
+}
+@media (max-width: 767px) {
+  .srv-table {
+    --t-name: minmax(120px, 1.6fr);
+    --t-net: ;
+  }
+  #monitor-root:not(.layout-cards) :is(.srv-head, .srv-row) > .c-net {
+    display: none;
+  }
+}
+@media (min-width: 640px) {
+  .srv-row > .c-meta {
+    display: none;
+  }
+}
+@media (max-width: 639px) {
+  #monitor-root:not(.layout-cards) .srv-frame {
+    border-radius: var(--radius);
+  }
+  #monitor-root:not(.layout-cards) .srv-head {
+    display: none;
+  }
+  /* Compact rows: name and health on the first line, then OS, location
+     and uptime, three meters (label and value on one line, a 10 px bar
+     below), and the network rates. */
+  #monitor-root:not(.layout-cards) .srv-row {
     grid-template-columns: 1fr 1fr 1fr;
     grid-template-areas:
       'name name health'
@@ -1311,19 +2102,44 @@ html.kb .copy-btn:focus-visible {
       'cpu mem disk'
       'net net net';
     row-gap: 6px;
-    column-gap: 14px;
-    padding: 10px var(--card-pad) 11px;
+    column-gap: 12px;
+    padding: 11px 14px 12px;
+    font-size: 12px;
+    line-height: 18px;
   }
-  .srv-row > .c-name { grid-area: name; }
-  .srv-row > .c-health {
+  #monitor-root:not(.layout-cards) .srv-row:first-child {
+    border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+  }
+  #monitor-root:not(.layout-cards) .srv-row:only-child {
+    border-radius: calc(var(--radius) - 1px);
+  }
+  #monitor-root:not(.layout-cards) .srv-row .dot {
+    width: 6px;
+    height: 6px;
+    box-shadow: 0 0 0 2px var(--lamp-ring, transparent);
+  }
+  #monitor-root:not(.layout-cards) .srv-row .c-name {
+    gap: 6px;
+  }
+  #monitor-root:not(.layout-cards) .srv-name {
+    font-size: 13px;
+  }
+  #monitor-root:not(.layout-cards) .srv-row > .c-name { grid-area: name; }
+  #monitor-root:not(.layout-cards) .srv-row > .c-health {
     grid-area: health;
     justify-self: end;
   }
-  /* A single line, so every card has the same rhythm: the OS name truncates
-     first, a long location name stops at 40%, the uptime never shrinks. A
-     line with anything in it is as tall as a flag from the start (see
-     .meta-line); a host that never reported has none and takes no room. */
-  .srv-row > .c-meta {
+  #monitor-root:not(.layout-cards) .health-text {
+    font-size: 12px;
+  }
+  #monitor-root:not(.layout-cards) .srv-row > .c-health .m-label {
+    display: none;
+  }
+  /* One line on every card: the flag and the system's mark, then the
+     uptime; a location with no flag (its name) stops at 40 %. A line with
+     anything in it is as tall as a flag from the start; a host that never
+     reported has none and takes no room. */
+  #monitor-root:not(.layout-cards) .srv-row > .c-meta {
     grid-area: meta;
     display: flex;
     align-items: center;
@@ -1332,8 +2148,8 @@ html.kb .copy-btn:focus-visible {
     font-size: 12px;
     color: var(--text-2);
   }
-  .srv-row > .c-meta:not(:empty) {
-    min-height: 22px;
+  #monitor-root:not(.layout-cards) .srv-row > .c-meta:not(:empty) {
+    min-height: 20px;
   }
   .srv-row > .c-meta > * {
     display: flex;
@@ -1346,61 +2162,181 @@ html.kb .copy-btn:focus-visible {
   .srv-row > .c-meta > .meta-loc {
     max-width: 40%;
   }
-  .srv-row > .c-cpu { grid-area: cpu; }
-  .srv-row > .c-mem { grid-area: mem; }
-  .srv-row > .c-disk { grid-area: disk; }
-  .srv-row > .c-cpu,
-  .srv-row > .c-mem,
-  .srv-row > .c-disk {
+  .srv-row > .c-meta .loc,
+  .srv-row > .c-meta .os {
+    gap: 6px;
+  }
+  #monitor-root:not(.layout-cards) .srv-row > .c-cpu { grid-area: cpu; }
+  #monitor-root:not(.layout-cards) .srv-row > .c-mem { grid-area: mem; }
+  #monitor-root:not(.layout-cards) .srv-row > .c-disk { grid-area: disk; }
+  #monitor-root:not(.layout-cards) .srv-row > :is(.c-cpu, .c-mem, .c-disk) {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    row-gap: 3px;
+    row-gap: 4px;
   }
-  /* Network follows the same label-left / value-right pattern as the meters,
-     so its rates line up under the Disk column instead of reading as a loose
-     sentence. */
-  .srv-row > .c-net {
+  #monitor-root:not(.layout-cards) .srv-row > .c-net {
     grid-area: net;
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-top: 2px;
   }
-  .srv-row > .c-net .cell-num {
-    font-size: 12px;
+  #monitor-root:not(.layout-cards) .srv-row .net {
+    flex-direction: row;
+    gap: 12px;
   }
-  .srv-row > .c-uptime,
-  .srv-row > .c-loc,
-  .srv-row > .c-os {
+  #monitor-root:not(.layout-cards) .srv-row > :is(.c-uptime, .c-loc, .c-os) {
     display: none;
   }
-  .srv-row .meter {
+  #monitor-root:not(.layout-cards) .srv-row .meter {
     display: contents;
   }
-  .srv-row .m-label {
-    display: inline;
+  #monitor-root:not(.layout-cards) .srv-row .m-label {
     flex: 1 1 auto;
-    margin: 0;
-    font-size: 12px;
+    font-size: 11px;
     color: var(--text-3);
   }
-  .srv-row .meter-val {
+  #monitor-root:not(.layout-cards) .srv-row .meter-val {
     width: auto;
     font-size: 12px;
-    text-align: right;
+    font-weight: 500;
   }
-  .srv-row .meter-track {
+  #monitor-root:not(.layout-cards) .srv-row .meter-track {
     flex: 1 1 100%;
-    max-width: none;
+    height: 4px;
   }
-  /* No hover on phones: the dialog has its own copy button, so the cards
-     stay free of a repeated icon. */
+  /* No hover on phones: the dialog has its own copy button. */
   .copy-btn {
+    display: none;
+  }
+  /* Columns hidden in the view menu leave the compact rows too. */
+  .hide-col-loc .srv-row .meta-loc,
+  .hide-col-os .srv-row .meta-os,
+  .hide-col-uptime .srv-row .meta-up {
     display: none;
   }
 }
 
+/* ============================================================
+   Card layout (view menu → Cards), Beszel's system cards
+   ============================================================ */
+#monitor-root.layout-cards .srv-frame {
+  border: 0;
+  background: none;
+}
+#monitor-root.layout-cards .srv-head {
+  display: none;
+}
+#monitor-root.layout-cards #systems-body[role='list'] {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
+  gap: 16px;
+}
+/* A card: the name on a tinted band with the flag and the system's mark at
+   its right end; then a line per reading, in the table's order (health
+   first): its name, the figure, the bar. */
+#monitor-root.layout-cards .srv-row {
+  --card-x: 20px;
+  grid-template-columns: 72px 48px minmax(0, 1fr);
+  grid-template-areas: none;
+  align-content: start;
+  align-items: center;
+  row-gap: 10px;
+  column-gap: 10px;
+  min-height: 0;
+  padding: 0 var(--card-x) 16px;
+  border: 1px solid var(--card-line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  font-size: 14px;
+  line-height: 20px;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+}
+#monitor-root.layout-cards .srv-row:last-child {
+  border-bottom: 1px solid var(--card-line);
+  border-radius: var(--radius-lg);
+}
+@media (hover: hover) {
+  #monitor-root.layout-cards .srv-row:hover {
+    background: var(--surface);
+    box-shadow: var(--shadow-menu);
+  }
+}
+#monitor-root.layout-cards .srv-row > .c-name {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  margin: 0 calc(-1 * var(--card-x)) 4px;
+  padding: 12px 80px 12px 16px;
+  background: var(--card-head);
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
+}
+#monitor-root.layout-cards .srv-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 24px;
+}
+#monitor-root.layout-cards .srv-row > :is(.c-loc, .c-os) {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  justify-self: end;
+  align-self: center;
+  margin-bottom: 4px;
+  position: relative;
+}
+#monitor-root.layout-cards .srv-row > .c-os {
+  margin-right: -4px;
+}
+#monitor-root.layout-cards .srv-row > .c-loc {
+  margin-right: 24px;
+}
+#monitor-root.layout-cards.hide-col-os .srv-row > .c-loc {
+  margin-right: -4px;
+}
+#monitor-root.layout-cards :is(.loc-text, .os-text) {
+  display: none;
+}
+#monitor-root.layout-cards .flag-icon {
+  width: 20px;
+  height: 20px;
+}
+#monitor-root.layout-cards .srv-row .os-icon {
+  width: 18px;
+  height: 18px;
+}
+#monitor-root.layout-cards .srv-row > :is(.c-cpu, .c-mem, .c-disk, .c-net, .c-uptime, .c-health),
+#monitor-root.layout-cards .srv-row .meter {
+  display: contents;
+}
+#monitor-root.layout-cards .srv-row .m-label {
+  grid-column: 1;
+  font-size: 13px;
+}
+/* No dashes in a card's heading for a host that has not reported. */
+#monitor-root.layout-cards .srv-row > :is(.c-loc, .c-os) > .t-3 {
+  display: none;
+}
+#monitor-root.layout-cards .srv-row .meter-val {
+  grid-column: 2;
+  width: auto;
+}
+#monitor-root.layout-cards .srv-row .meter-track {
+  grid-column: 3;
+  min-width: 0;
+}
+#monitor-root.layout-cards .srv-row :is(.net, [data-f='uptime'], [data-f='health']) {
+  grid-column: 2 / -1;
+  min-width: 0;
+}
+#monitor-root.layout-cards .srv-row .net {
+  flex-direction: row;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 20px;
+}
+#monitor-root.layout-cards .srv-row > .c-meta {
+  display: none;
+}
 /* ============================================================
    Modal / dialog
    ============================================================ */
@@ -1426,6 +2362,8 @@ html.kb .copy-btn:focus-visible {
   position: absolute;
   inset: 0;
   background: var(--backdrop);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
   animation: fade-in 0.15s ease-out;
 }
 .modal-panel {
@@ -1439,6 +2377,7 @@ html.kb .copy-btn:focus-visible {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-dialog);
   animation: modal-in 0.18s ease-out;
   overflow: hidden;
 }
@@ -1446,29 +2385,34 @@ html.kb .copy-btn:focus-visible {
    head, body and foot lay out as in any other dialog. */
 .modal-form { display: contents; }
 .modal-panel.is-wide { max-width: 720px; }
-.modal-panel.is-xl { max-width: 1000px; }
+/* The server dialog: room for the disk table's ten columns on one line. */
+.modal-panel.is-xl { max-width: 1024px; }
 .modal-root.is-closing .modal-backdrop { animation: fade-out 0.12s ease-in forwards; }
 .modal-root.is-closing .modal-panel { animation: modal-out 0.12s ease-in forwards; }
+/* Pulse's dialog: 24 px all round, the title in 20 px semibold. */
 .modal-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  padding: 16px 20px 10px;
+  gap: 16px;
+  padding: 24px 24px 0;
   flex-shrink: 0;
 }
 .modal-title {
-  font-size: 16px;
+  font-size: 20px;
   font-weight: 600;
+  line-height: 28px;
+  letter-spacing: -0.01em;
   color: var(--text);
 }
 .modal-sub {
-  font-size: 12px;
-  color: var(--text-3);
-  margin-top: 2px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--text-2);
+  margin-top: 4px;
 }
 .modal-body {
-  padding: 16px 20px;
+  padding: 16px 24px 24px;
   overflow-y: auto;
   overscroll-behavior: contain;
   flex: 1 1 auto;
@@ -1483,10 +2427,20 @@ html.kb .modal-body:focus-visible {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 20px 14px;
-  border-top: 1px solid var(--border);
+  gap: 12px;
+  padding: 16px 24px;
+  border-top: 1px solid var(--border-soft);
   flex-shrink: 0;
+}
+/* A dialog's buttons: 36 px, as the fields above them (40 for a finger). */
+.modal-foot > .btn {
+  height: 36px;
+  padding: 0 16px;
+}
+@media (pointer: coarse) {
+  .modal-foot > .btn {
+    height: 40px;
+  }
 }
 @media (max-width: 639px) {
   .modal-root {
@@ -1513,15 +2467,20 @@ html.kb .modal-body:focus-visible {
     flex-direction: column-reverse;
     align-items: stretch;
     gap: 4px;
-    padding: 14px 16px 12px;
+    padding: 16px 16px 0;
   }
   .modal-head > .shrink-0,
   .modal-head > .icon-btn {
     align-self: flex-end;
     margin: -6px -6px 0 0;
   }
-  .modal-body { padding: 14px 16px; }
-  .modal-foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .modal-body { padding: 16px; }
+  .modal-foot { padding: 12px 16px calc(16px + env(safe-area-inset-bottom, 0px)); }
+  /* A dialog fills the screen here: nothing behind it to blur. */
+  .modal-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   /* A confirmation is a sentence and two buttons: it rises from the bottom
      at its own height instead of filling the screen, title and close button
      on one line. */
@@ -1542,6 +2501,12 @@ html.kb .modal-body:focus-visible {
 body.modal-open {
   overflow: hidden;
 }
+@media (prefers-reduced-transparency: reduce) {
+  .modal-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
 @keyframes modal-in { from { opacity: 0; } to { opacity: 1; } }
@@ -1552,7 +2517,7 @@ body.modal-open {
 /* Detail dialog internals */
 /* The server name with its health pill. A pill that wraps under a long name
    lines up with the name, not with the status dot in front of it; the dot
-   sits centred on the name's first line (24 px). */
+   sits centred on the name's first line (28 px). */
 .title-line {
   position: relative;
   display: flex;
@@ -1565,24 +2530,24 @@ body.modal-open {
 .title-line > .dot {
   position: absolute;
   left: 0;
-  top: 8.5px;
+  top: 10px;
 }
 .meta-line {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 14px;
-  font-size: 12px;
+  gap: 4px 16px;
+  font-size: 13px;
+  line-height: 20px;
   color: var(--text-2);
 }
-/* A flag (22 px) is taller than the text beside it and only shows once its
-   SVG has arrived: every part keeps a flag's height from the start, so a
-   line never grows when one lands. */
+/* A flag only shows once its image has arrived: every part keeps a line's
+   height from the start, so a line never grows when one lands. */
 .meta-line > * {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 22px;
+  gap: 6px;
+  min-height: 20px;
   white-space: nowrap;
 }
 /* A part whose text moves with the clock ("updated 5s ago"): all its forms
@@ -1602,12 +2567,13 @@ body.modal-open {
   display: grid;
   grid-template-columns: minmax(96px, max-content) 1fr;
   column-gap: 16px;
-  row-gap: 6px;
-  font-size: 13px;
+  row-gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
   align-items: baseline;
 }
 .kv dt {
-  color: var(--text-3);
+  color: var(--text-2);
   white-space: nowrap;
 }
 .kv dd {
@@ -1619,23 +2585,36 @@ body.modal-open {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
+  line-height: 20px;
 }
+/* The list's table in small: the heading row on its own ground, its
+   names in the same grey as the list's headings (in sentence case even in
+   English: this table is dense and capitals would widen it past the
+   dialog). */
 .dtable th {
   text-align: left;
-  font-weight: 400;
+  font-weight: 500;
   color: var(--text-3);
   font-size: 12px;
-  padding: 6px 8px;
+  line-height: 16px;
+  padding: 10px 8px;
+  background: var(--head);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
 .dtable td {
-  padding: 7px 8px;
-  border-bottom: 1px solid var(--border);
+  padding: 8px;
+  border-bottom: 1px solid var(--border-soft);
   color: var(--text);
   white-space: nowrap;
   vertical-align: middle;
   font-variant-numeric: tabular-nums;
+}
+.dtable :is(th, td):first-child {
+  padding-left: 12px;
+}
+.dtable :is(th, td):last-child {
+  padding-right: 12px;
 }
 .dtable tr:last-child td {
   border-bottom: 0;
@@ -1693,7 +2672,7 @@ html.kb .dtable-scroll:focus-visible {
   gap: 8px;
   align-items: flex-start;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 20px;
   padding: 4px 0;
 }
 .issue svg {
@@ -1736,32 +2715,39 @@ html.kb .dtable-scroll:focus-visible {
   }
 }
 
+/* The dialog's cards: Pulse's chart card (the TCPing tab's too). */
+.d-card,
 .metric-card {
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
+  padding: 16px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
   min-width: 0;
 }
-.metric-card .mc-head {
-  font-size: 12px;
-  color: var(--text-2);
-}
-.metric-card .mc-head svg {
-  display: none;
+/* Every card in the dialog is titled alike (CPU, memory, disk, network,
+   system, TCPing): 14 px semibold, set apart from the grey names of its
+   lines; the hardware tab's sections, a long page, keep 16 px headings. */
+.metric-card .mc-head,
+.d-card > .section-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--text);
 }
 .metric-card .mc-val {
-  font-size: 22px;
+  font-size: 24px;
   font-weight: 600;
-  line-height: 1.2;
-  margin: 4px 0 8px;
+  line-height: 32px;
+  letter-spacing: -0.02em;
+  margin: 8px 0 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 .metric-card .mc-sub {
-  font-size: 12px;
-  color: var(--text-3);
-  margin-top: 8px;
-  line-height: 1.5;
+  font-size: 13px;
+  color: var(--text-2);
+  margin-top: 12px;
+  line-height: 20px;
 }
 .metric-card .mc-line {
   overflow-wrap: anywhere;
@@ -1774,11 +2760,11 @@ html.kb .dtable-scroll:focus-visible {
 /* Two-column key/value blocks share one label width so the value columns
    of consecutive blocks (processor, memory, system) line up. */
 .kv-2 {
-  grid-template-columns: 136px 1fr 136px 1fr;
+  grid-template-columns: 148px 1fr 148px 1fr;
 }
 @media (max-width: 639px) {
   .kv-2 {
-    grid-template-columns: 120px 1fr;
+    grid-template-columns: 128px 1fr;
   }
 }
 .sensor-group + .sensor-group {
@@ -1861,6 +2847,17 @@ html.kb .dtable-scroll:focus-visible {
     position: absolute;
     inset: 0 -8px;
   }
+  /* The password's eye (32 px) and the filter's clear button (28 px): the
+     field's full 40 px height. */
+  .field-eye::after,
+  .filter-clear::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
+  }
+  .filter-clear::after {
+    inset: -6px;
+  }
   /* The name's copy button only shows on hover: on a touch screen it would
      be an invisible target beside the name, copying instead of opening the
      dialog (which has its own copy button). */
@@ -1872,131 +2869,235 @@ html.kb .dtable-scroll:focus-visible {
 /* ============================================================
    Top bar / footer
    ============================================================ */
-/* Above the page, so the theme menu that drops from it stays on top of the
-   cards (in glass mode each frosted card is a layer of its own). */
+/* DS's console bar: the window's full width on the card colour with a
+   hairline under it, 56 px tall (52 on a phone): the mark and the name,
+   then the stream's state and ghost buttons at the right. Its content keeps
+   to the page's width and edges: the mark stands over the cards' text. It
+   sits above the page, so the theme menu that drops from it stays over the
+   cards. */
 .topbar {
   position: relative;
   z-index: 30;
-  border-bottom: 1px solid var(--border);
   background: var(--surface);
+  border-bottom: 1px solid var(--border-card);
 }
-.brand-name {
-  font-size: 16px;
-  font-weight: 600;
+.topbar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 56px;
+  padding: 0 24px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  transition: opacity 0.15s ease;
+}
+@media (hover: hover) {
+  .brand:hover {
+    opacity: 0.8;
+  }
+}
+.brand-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
   color: var(--text);
 }
-/* The pulse line in the top bar beats slowly; it stays still for anyone who
-   asks for less motion (the rule at the end of this file). */
-.pulse-beat {
-  animation: pulse-beat 2.4s ease-in-out infinite;
+.brand-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: -0.01em;
+  color: var(--text);
 }
-@keyframes pulse-beat {
+/* The heartbeat (nav.ts): the mark dims and comes back when fresh readings
+   arrive. */
+.brand-logo.is-beat {
+  animation: brand-beat 0.8s ease-in-out;
+}
+@keyframes brand-beat {
   0%,
-  100% { opacity: 0.55; }
-  50% { opacity: 1; }
+  100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }
+.topbar-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+/* DS's live indicator: the stream's state in a word and a dot, green while
+   live, amber while it reconnects, red once it has given up for now. */
 .live {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  margin-right: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
   color: var(--text-2);
-  padding: 0 6px;
+  white-space: nowrap;
 }
-.live .dot { width: 6px; height: 6px; }
-.live[data-state='live'] .dot { background: var(--ok); }
-.live[data-state='reconnecting'] .dot { background: var(--warn); }
-.live[data-state='offline'] .dot { background: var(--crit); }
+.live .dot {
+  width: 6px;
+  height: 6px;
+  background: var(--dot-wait);
+}
+.live[data-state='live'] .dot { background: var(--dot-on); box-shadow: 0 0 0 3px rgba(61, 184, 102, 0.18); }
+.live[data-state='reconnecting'] .dot { background: var(--warn-fill); }
+.live[data-state='offline'] .dot { background: var(--dot-off); }
+@media (max-width: 379px) {
+  .live {
+    margin-right: 4px;
+  }
+}
+/* A ghost button: no border or ground until the pointer is over it; 40 px
+   for a finger. */
+.nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+@media (hover: hover) {
+  .nav-btn:hover,
+  .nav-btn[aria-expanded='true'] {
+    background: var(--accent);
+  }
+}
+@media (pointer: coarse) {
+  .nav-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
+@media (max-width: 639px) {
+  /* 12 px in on the left, as the overview and the list card below it. */
+  .topbar-bar {
+    height: 52px;
+    padding: 0 4px 0 12px;
+  }
+  .topbar-tools {
+    gap: 0;
+  }
+}
+
+/* The footer: the project's mark, name and line, and its source at the
+   right, lined up with the top bar's content. */
+.foot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 25px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-2);
+}
+.foot-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.foot-brand svg {
+  flex: none;
+  opacity: 0.8;
+}
+.foot-name {
+  font-weight: 500;
+}
+.foot-tag {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+.foot-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -6px -6px -6px 0;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  transition: color 0.15s ease;
+}
+@media (hover: hover) {
+  .foot-link:hover {
+    color: var(--text);
+  }
+}
+@media (max-width: 639px) {
+  .foot-bar {
+    padding: 16px 17px;
+  }
+}
 
 /* ============================================================
    Admin list
    ============================================================ */
-/* The console header: title and count, the two main actions, then the page
-   tools behind a hairline. On a phone the tools sit beside the title and the
-   actions take the line below, so nothing wraps in either language. */
-.admin-top {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas:
-    'heading tools'
-    'actions actions';
-  align-items: center;
-  gap: 12px;
-  padding: 16px var(--card-pad) 14px;
-}
-.admin-heading {
-  grid-area: heading;
-  min-width: 0;
-}
-.admin-actions {
-  grid-area: actions;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.admin-tools {
-  grid-area: tools;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-@media (min-width: 768px) {
-  .admin-top {
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    grid-template-areas: 'heading actions tools';
-    padding-top: 18px;
-    padding-bottom: 16px;
-  }
-  .admin-tools {
-    padding-left: 10px;
-    border-left: 1px solid var(--border);
-  }
+/* The console's head is the dashboard's (.dash-head): the title and its
+   line, then Pulse's three buttons — refresh, the settings menu, add. */
+.btn-caret {
+  display: inline-flex;
+  margin-right: -4px;
+  opacity: 0.6;
 }
 
-/* The side padding every list card shares, its header included, so a title
-   lines up with the rows under it (the dashboard's rows use the same). */
-.card {
-  --card-pad: 18px;
-}
-@media (max-width: 1023px) {
-  .card {
-    --card-pad: 16px;
-  }
-}
-@media (max-width: 639px) {
-  .card {
-    --card-pad: 14px;
-  }
-}
-
-/* The list is a table like the dashboard's: one card, a row of column
-   headings, hairlines between rows. Every line in a row is 24 px, so a row
+/* The list is a table like the dashboard's: a framed box, a row of column
+   headings on its own ground, hairlines between rows. Every line in a row is 24 px, so a row
    reads straight across: name / system / IPv4 / received on the first line,
    id and type / CPU / IPv6 / sent on the second, tags underneath. The areas
    change with the width: on a tablet the system line moves under the name,
    below 768 px (phones, narrow tablets) the row becomes a card. Touch
    screens have no drag handle. */
 .admin-table {
-  --a-cols: 16px minmax(0, 1.45fr) minmax(0, 1.2fr) minmax(0, 1.3fr) 92px 94px;
+  --a-pad: 16px;
+  /* Where the name and the lines under it start, after the status dot. */
+  --a-indent: 15px;
+  --a-dot: 0px;
+  --a-cols: 20px minmax(0, 1.45fr) minmax(0, 1.2fr) minmax(0, 1.3fr) 92px 104px;
   --a-areas: 'grip main sys net traffic actions' 'grip tags tags . . .';
   --a-head: 'grip main sys net traffic actions';
 }
 @media (max-width: 1023px) {
   .admin-table {
-    --a-cols: 16px minmax(0, 1fr) minmax(168px, 1fr) 84px 94px;
+    --a-cols: 20px minmax(0, 1fr) minmax(168px, 1fr) 84px 104px;
     --a-areas: 'grip main net traffic actions' 'grip sys sys sys sys' 'grip tags tags tags tags';
     --a-head: 'grip main net traffic actions';
   }
 }
 @media (max-width: 767px) {
   .admin-table {
-    --a-cols: 16px minmax(0, 1fr) auto;
+    --a-pad: 12px;
+    --a-cols: 20px minmax(0, 1fr) auto;
     --a-areas: 'grip main actions' 'grip sys sys' 'grip net traffic' 'grip tags tags';
   }
 }
 @media (pointer: coarse) {
   .admin-table {
-    --a-cols: minmax(0, 1.45fr) minmax(0, 1.2fr) minmax(0, 1.3fr) 92px 94px;
+    --a-cols: minmax(0, 1.45fr) minmax(0, 1.2fr) minmax(0, 1.3fr) 92px 104px;
     --a-areas: 'main sys net traffic actions' 'tags tags . . .';
     --a-head: 'main sys net traffic actions';
   }
@@ -2007,7 +3108,7 @@ html.kb .dtable-scroll:focus-visible {
 }
 @media (pointer: coarse) and (max-width: 1023px) {
   .admin-table {
-    --a-cols: minmax(0, 1fr) minmax(168px, 1fr) 84px 94px;
+    --a-cols: minmax(0, 1fr) minmax(168px, 1fr) 84px 104px;
     --a-areas: 'main net traffic actions' 'sys sys sys sys' 'tags tags tags tags';
     --a-head: 'main net traffic actions';
   }
@@ -2023,23 +3124,39 @@ html.kb .dtable-scroll:focus-visible {
   display: grid;
   grid-template-columns: var(--a-cols);
   column-gap: 16px;
-  padding: 0 var(--card-pad);
+  padding: 0 var(--a-pad);
 }
+/* In English the small labels over figures (column names, the overview's
+   tiles, a menu's sections) are set in capitals, slightly spaced, as on an
+   instrument panel; Chinese needs neither. */
+html[lang='en'] :is(.srv-head, .admin-head, .stat-head, .menu-label) {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+/* The dashboard's heading row: 40 px on its own ground, the names alone. */
 .admin-head {
   grid-template-areas: var(--a-head);
   align-items: center;
-  height: 36px;
+  height: 40px;
+  background: var(--head);
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
   font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
   color: var(--text-3);
   white-space: nowrap;
-  border-bottom: 1px solid var(--border);
 }
 .admin-head > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
   overflow: hidden;
 }
 .admin-head > .h-grip { grid-area: grip; }
-.admin-head > .h-main { grid-area: main; padding-left: 15px; }
+.admin-head > .h-main { grid-area: main; }
 .admin-head > .h-sys { grid-area: sys; }
 .admin-head > .h-net { grid-area: net; }
 .admin-head > .h-traffic { grid-area: traffic; }
@@ -2059,9 +3176,16 @@ html.kb .dtable-scroll:focus-visible {
 }
 .admin-row:last-child {
   border-bottom: 0;
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px);
 }
 .admin-row > .a-grip { grid-area: grip; height: 24px; }
+/* The handle: what a pointer drags and the keyboard's ↑/↓ (admin/main.ts). */
+.a-grip {
+  border-radius: 6px;
+}
+html.kb .a-grip:focus-visible {
+  outline-offset: 0;
+}
 .admin-row > .a-main { grid-area: main; min-width: 0; }
 .admin-row > .a-sys { grid-area: sys; min-width: 0; }
 .admin-row > .a-net { grid-area: net; min-width: 0; }
@@ -2072,20 +3196,20 @@ html.kb .dtable-scroll:focus-visible {
    line and the lines below start under the name, not under the dot. */
 .a-title {
   position: relative;
-  padding: 2px 0 2px 15px;
+  padding: 2px 0 2px var(--a-indent);
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 20px;
   color: var(--text);
   overflow-wrap: anywhere;
 }
 .a-title > .dot {
   position: absolute;
-  left: 0;
+  left: var(--a-dot);
   top: 8.5px;
 }
 .a-meta {
-  padding: 3px 0 3px 15px;
+  padding: 3px 0 3px var(--a-indent);
   color: var(--text-3);
 }
 .a-sys {
@@ -2137,8 +3261,12 @@ html.kb .dtable-scroll:focus-visible {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 2px;
-  margin-top: -3px;
+  gap: 4px;
+  margin-top: -4px;
+}
+/* Pulse's row actions: 32 px, in the text colour. */
+.a-actions .icon-btn {
+  color: var(--text);
 }
 .a-tags {
   display: flex;
@@ -2146,14 +3274,14 @@ html.kb .dtable-scroll:focus-visible {
   gap: 4px;
   min-width: 0;
   margin-top: 6px;
-  padding-left: 15px;
+  padding-left: var(--a-indent);
 }
 @media (max-width: 1023px) {
   .admin-head > .h-sys {
     display: none;
   }
   .admin-row > .a-sys {
-    padding-left: 15px;
+    padding-left: var(--a-indent);
   }
   /* Under the name a host that never reported has no system line at all,
      rather than a line holding a dash. */
@@ -2169,7 +3297,7 @@ html.kb .dtable-scroll:focus-visible {
     column-gap: 10px;
   }
   .admin-row > .a-net {
-    padding-left: 15px;
+    padding-left: var(--a-indent);
     margin-top: 4px;
   }
   .admin-row > .a-traffic {
@@ -2203,6 +3331,172 @@ html.kb .dtable-scroll:focus-visible {
 }
 .admin-row.drop-before { box-shadow: inset 0 2px 0 0 var(--text); }
 .admin-row.drop-after { box-shadow: inset 0 -2px 0 0 var(--text); }
+/* The event log: the admin list's frame and heading row. One line per event
+   from 768 px: time, server, event, what happened, what became of the
+   notification. Below that each event is a short block: the event and the
+   server, the time on the right, then what happened and the notification. */
+.ev-frame {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.ev-head,
+.ev-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 0.9fr) 112px minmax(0, 2fr) 96px;
+  column-gap: 16px;
+  padding: 0 16px;
+}
+.ev-head {
+  align-items: center;
+  height: 40px;
+  background: var(--head);
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+html[lang='en'] .ev-head {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.ev-head > div {
+  min-width: 0;
+  overflow: hidden;
+}
+.ev-frame.is-empty .ev-head {
+  display: none;
+}
+.ev-row {
+  align-items: baseline;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text);
+}
+.ev-row:last-child {
+  border-bottom: 0;
+}
+.ev-time {
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ev-server {
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.ev-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.ev-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  align-self: center;
+  background: var(--dot-wait);
+}
+.ev-dot.is-crit { background: var(--crit-fill); }
+.ev-dot.is-warn { background: var(--high-fill); }
+.ev-dot.is-ok { background: var(--dot-on); }
+.ev-dot.is-info { background: var(--dot-wait); }
+.ev-detail {
+  min-width: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.ev-detail > div + div {
+  margin-top: 2px;
+}
+.ev-detail .is-crit { color: var(--crit); }
+.ev-detail .is-warn { color: var(--warn); }
+.ev-errors {
+  font-size: 12px;
+  line-height: 18px;
+}
+/* The rest of a long issue list, folded: the summary reads as a quiet link. */
+.ev-more > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  color: var(--text-3);
+  cursor: pointer;
+  list-style: none;
+}
+.ev-more > summary::-webkit-details-marker {
+  display: none;
+}
+.ev-more > summary::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.ev-more[open] > summary::after {
+  margin-top: 3px;
+  transform: rotate(225deg);
+}
+@media (hover: hover) {
+  .ev-more > summary:hover {
+    color: var(--text);
+  }
+}
+.ev-more > div + div,
+.ev-more > summary + div {
+  margin-top: 2px;
+}
+.ev-delivery {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.ev-delivery.is-ok { color: var(--text-2); }
+/* "Notification:" before the state, for a screen reader on a wide screen
+   (the column's heading is not read) and on a phone, where there is none. */
+@media (min-width: 768px) {
+  .ev-dl-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+}
+.ev-delivery.is-warn { color: var(--warn); }
+.ev-delivery.is-crit { color: var(--crit); }
+@media (max-width: 767px) {
+  .ev-head {
+    display: none;
+  }
+  .ev-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'kind time' 'server server' 'detail detail' 'delivery delivery';
+    row-gap: 2px;
+    padding: 12px;
+  }
+  .ev-row > .ev-time { grid-area: time; font-size: 12px; }
+  .ev-row > .ev-server { grid-area: server; }
+  .ev-row > .ev-kind { grid-area: kind; font-weight: 500; }
+  .ev-row > .ev-detail { grid-area: detail; }
+  .ev-row > .ev-delivery { grid-area: delivery; font-size: 12px; line-height: 18px; white-space: normal; }
+}
+
 .drag-handle {
   color: var(--text-3);
   cursor: grab;
@@ -2309,6 +3603,47 @@ html.kb .dtable-scroll:focus-visible {
 .toast.err .ti { background: var(--crit); }
 .toast.info .ti { background: var(--info); }
 
+/* An empty or failed list: an icon on a quiet tile, a line, what to do next. */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 64px 24px;
+  text-align: center;
+}
+.empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-lg);
+  background: var(--chip);
+  color: var(--text-2);
+}
+.empty-icon.is-crit {
+  background: var(--crit-tint);
+  color: var(--crit);
+}
+.empty-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--text);
+}
+.empty-desc {
+  max-width: 48ch;
+  margin-top: 4px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--text-2);
+  text-wrap: pretty;
+}
+.empty-state > .btn {
+  margin-top: 20px;
+}
+
 /* Skeleton */
 .skeleton {
   border-radius: 4px;
@@ -2342,10 +3677,12 @@ html.kb .dtable-scroll:focus-visible {
 }
 
 /* Login */
-/* The login card is centred; once the page knows whether it signs in or sets
-   a first password it keeps that top edge (`is-held`, login/main.ts), so a
-   message under the password extends it downwards instead of moving the
-   field being typed in. */
+/* DS's sign-in card: 400 px, its text on the left, and everything in it: the
+   brand, the title, labelled fields, then under a hairline the way back with
+   the language and theme. The box is centred; once the page knows whether it
+   signs in or sets a first password it keeps that top edge (`is-held`,
+   login/main.ts), so a message under the password extends it downwards
+   instead of moving the field being typed in. */
 .login-wrap {
   min-height: 100vh;
   min-height: 100dvh;
@@ -2359,71 +3696,142 @@ html.kb .dtable-scroll:focus-visible {
   justify-content: flex-start;
   padding-top: var(--login-top);
 }
-.login-card {
+.login-box {
   width: 100%;
-  max-width: 380px;
+  max-width: 400px;
+}
+.login-card {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 28px 26px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  padding: 28px;
 }
-
-/* ============================================================
-   Glass mode (optional admin toggle) — kept restrained
-   ============================================================ */
-/* A screen effect only: printing uses the plain light palette. */
-@media screen {
-  /* --bg is the gradient's base colour, so the loading screen and the edges a
-     trackpad overscroll reveals match the page. */
-  html.glass-enabled.dark body {
-    background-color: var(--bg);
-    background-image:
-      radial-gradient(ellipse 70% 55% at 5% 5%, rgba(124, 58, 237, 0.2) 0%, transparent 70%),
-      radial-gradient(ellipse 60% 65% at 95% 85%, rgba(59, 130, 246, 0.16) 0%, transparent 70%);
-    background-attachment: fixed;
-  }
-  html.glass-enabled.light body {
-    background-color: var(--bg);
-    background-image:
-      radial-gradient(ellipse 70% 55% at 5% 5%, rgba(124, 58, 237, 0.08) 0%, transparent 70%),
-      radial-gradient(ellipse 60% 65% at 95% 85%, rgba(59, 130, 246, 0.07) 0%, transparent 70%);
-    background-attachment: fixed;
-  }
-  html.glass-enabled.dark {
-    --bg: #0d0d12;
-    --surface: rgba(22, 22, 28, 0.6);
-    --surface-2: rgba(255, 255, 255, 0.05);
-    --border: rgba(255, 255, 255, 0.08);
-  }
-  html.glass-enabled.light {
-    --bg: #f4f4f9;
-    --surface: rgba(255, 255, 255, 0.75);
-    /* A dark tint, not a whiter white: hover, selection and chips must still
-       read against the frosted surface. */
-    --surface-2: rgba(0, 0, 0, 0.045);
-    --border: rgba(0, 0, 0, 0.07);
-  }
-  html.glass-enabled .card,
-  html.glass-enabled .login-card,
-  html.glass-enabled .topbar {
-    backdrop-filter: blur(18px) saturate(150%);
-    -webkit-backdrop-filter: blur(18px) saturate(150%);
-  }
-  /* Layers that float over other content stay opaque, and so does everything
-     drawn on them: a frosted menu inside a frosted card is not blurred at all in
-     Chromium (its backdrop ends at the card), so the rows behind the sort menu
-     showed through its items, and the chart's lines through its tooltip. */
-  html.glass-enabled .modal-panel,
-  html.glass-enabled .menu,
-  html.glass-enabled .toast {
-    --surface: var(--surface-solid);
-    background-color: var(--surface);
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 24px;
+}
+.login-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: var(--text);
+}
+.login-mark > svg,
+.login-mark > img {
+  width: 24px;
+  height: 24px;
+}
+.login-brand-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--text);
+}
+.login-title {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  text-wrap: balance;
+}
+.login-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-3);
+  text-wrap: pretty;
+}
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 24px;
+}
+.login-form .btn-primary {
+  margin-top: 4px;
+}
+@media (max-width: 639px) {
+  .login-card {
+    padding: 24px 20px;
   }
 }
-@media screen and (prefers-reduced-transparency: reduce) {
-  html.glass-enabled.dark,
-  html.glass-enabled.light {
-    --surface: var(--surface-solid);
+/* The password field with its eye on the right. */
+.field-pw {
+  position: relative;
+}
+.field-pw > .input.has-eye {
+  padding-right: 44px;
+}
+.field-eye {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+@media (hover: hover) {
+  .field-eye:hover {
+    background: var(--accent);
+    color: var(--text);
+  }
+}
+/* The card's foot: the way back on the left, language and theme on the
+   right (the theme menu opens upwards, .menu-up). */
+.login-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-soft);
+}
+.login-foot-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.login-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-left: -6px;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-2);
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.login-back-link svg {
+  flex: none;
+}
+@media (hover: hover) {
+  .login-back-link:hover {
+    background: var(--accent);
+    color: var(--text);
   }
 }
 
@@ -2432,11 +3840,12 @@ html.kb .dtable-scroll:focus-visible {
    3:1 for inputs and switches, --text-3 takes --text-2's place and --text-2
    moves towards --text, so the three levels stay apart. */
 @media (prefers-contrast: more) {
-  :root,
-  html.glass-enabled.light {
+  :root {
     --border-soft: rgba(0, 0, 0, 0.12);
     --border: rgba(0, 0, 0, 0.24);
     --border-strong: rgba(0, 0, 0, 0.46);
+    --border-card: rgba(0, 0, 0, 0.24);
+    --card-line: rgba(0, 0, 0, 0.16);
     --scroll-thumb: rgba(0, 0, 0, 0.4);
     --scroll-thumb-hover: rgba(0, 0, 0, 0.55);
     --text-2: #3f3f46;
@@ -2447,11 +3856,12 @@ html.kb .dtable-scroll:focus-visible {
   }
 }
 @media screen and (prefers-contrast: more) {
-  html.dark,
-  html.glass-enabled.dark {
+  html.dark {
     --border-soft: rgba(255, 255, 255, 0.12);
     --border: rgba(255, 255, 255, 0.22);
     --border-strong: rgba(255, 255, 255, 0.42);
+    --border-card: rgba(255, 255, 255, 0.22);
+    --card-line: rgba(255, 255, 255, 0.16);
     --scroll-thumb: rgba(255, 255, 255, 0.36);
     --scroll-thumb-hover: rgba(255, 255, 255, 0.5);
     --text-2: #c4c4cc;
@@ -2460,16 +3870,11 @@ html.kb .dtable-scroll:focus-visible {
     --switch-off: #6b6b73;
     --focus: #e8e8ea;
   }
-  /* Text stays on solid ground. */
-  html.glass-enabled.dark,
-  html.glass-enabled.light {
-    --surface: var(--surface-solid);
-  }
 }
 
 /* Printing and "Save as PDF": the light palette (see :root) on white paper,
    with the status colours, bars and dots kept, and only what reads on paper:
-   no buttons, search, sort, menus or live indicator. Hairlines are a little
+   no buttons, filter, view menu or other menus. Hairlines are a little
    firmer, as an 8 % grey line all but disappears from a printed page. An open
    dialog prints on its own, at full length. */
 @media print {
@@ -2478,6 +3883,8 @@ html.kb .dtable-scroll:focus-visible {
     --border-soft: rgba(0, 0, 0, 0.1);
     --border: rgba(0, 0, 0, 0.16);
     --border-strong: rgba(0, 0, 0, 0.28);
+    --border-card: rgba(0, 0, 0, 0.16);
+    --card-line: rgba(0, 0, 0, 0.1);
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
@@ -2489,21 +3896,14 @@ html.kb .dtable-scroll:focus-visible {
     padding-left: 0;
     padding-right: 0;
   }
-  .topbar .icon-btn,
-  .topbar .live,
-  #sort-wrap,
-  .admin-actions,
-  .admin-tools,
+  .topbar-tools,
+  .list-toolbar,
   .modal-head .icon-btn,
   .modal-foot,
   .menu,
   .toast-host,
   .tp-tip,
   .gate {
-    display: none !important;
-  }
-  /* The search box (its own rule: a browser without :has() drops it alone). */
-  div:has(> #system-filter-input) {
     display: none !important;
   }
   /* Grid cells keep their columns. */
@@ -2518,7 +3918,8 @@ html.kb .dtable-scroll:focus-visible {
   .srv-row,
   .admin-row,
   .metric-card,
-  .tp-frame,
+  .d-card,
+  .tp-card,
   .dtable tr,
   .sensor-group,
   .issue {
@@ -2598,19 +3999,24 @@ html.kb .dtable-scroll:focus-visible {
     margin-bottom: 0;
     border-bottom-color: Canvas;
   }
-  .tab[aria-selected='true'],
-  .tp-target[aria-pressed='true'] {
+  .tab[aria-selected='true'] {
     border-color: Highlight;
+  }
+  .tp-key[aria-pressed='true'] {
+    outline: 1px solid Highlight;
   }
   .stat[aria-pressed='true']:not([data-filter='all']) {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
-  /* Status colours carry meaning: keep them. */
+  /* Status colours carry meaning: keep them, and the chart's line colours,
+     which its legend names. */
   .dot,
   .meter-fill,
   .issue::before,
-  .toast .ti {
+  .toast .ti,
+  .tp-svg,
+  .tp-swatch {
     forced-color-adjust: none;
   }
 }

@@ -42,7 +42,6 @@ function rgba(c: string): number[] | null {
 /**
  * Keep the browser chrome (the iPhone status bar, Safari's tinted tab bar)
  * the colour of the top bar, or of the page where there is none (login).
- * A translucent bar (glass mode) is flattened over the page background.
  */
 export function syncThemeColor(): void {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');

@@ -97,7 +97,7 @@ async function login(password: string): Promise<Result> {
  */
 function holdCard(): void {
   const wrap = document.querySelector<HTMLElement>('.login-wrap');
-  const card = wrap?.querySelector<HTMLElement>('.login-card');
+  const card = wrap?.querySelector<HTMLElement>('.login-box');
   if (!wrap || !card) return;
   wrap.classList.remove('is-held');
   const top = card.getBoundingClientRect().top - wrap.getBoundingClientRect().top;
@@ -121,6 +121,7 @@ async function boot(): Promise<void> {
   const confirmWrap = document.getElementById('confirm-wrap') as HTMLElement;
   const confirm = document.getElementById('confirm') as HTMLInputElement;
   const submit = document.getElementById('login-submit') as HTMLButtonElement;
+  const submitText = document.getElementById('login-submit-text') as HTMLElement;
   const codeWrap = document.getElementById('code-wrap') as HTMLElement;
   const code = document.getElementById('setup-code') as HTMLInputElement;
   const title = document.getElementById('login-title') as HTMLElement;
@@ -142,7 +143,7 @@ async function boot(): Promise<void> {
   if (!isSet) {
     title.setAttribute('data-i18n', 'login.setupTitle');
     subtitle.setAttribute('data-i18n', locked ? 'login.setupLockedSubtitle' : 'login.setupSubtitle');
-    submit.setAttribute('data-i18n', 'login.setupSubmit');
+    submitText.setAttribute('data-i18n', 'login.setupSubmit');
     confirmWrap.hidden = false;
     confirm.required = true;
     pw.autocomplete = 'new-password';

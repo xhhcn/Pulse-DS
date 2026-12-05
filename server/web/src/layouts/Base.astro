@@ -1,10 +1,13 @@
 ---
 /**
  * Shared document shell: meta, pre-paint theme/language bootstrap, the
- * synchronous navbar-config load (localized tab title, favicon, glass mode,
- * operator custom CSS/JS) and the global stylesheet.
+ * synchronous site-config load (localized tab title, favicon) and the global
+ * stylesheet.
  */
 import '../styles/global.css';
+// The same file global.css loads: fetched with the stylesheet rather than
+// after it, so the first paint is already in Inter.
+import interFontUrl from '../assets/fonts/InterVariable.woff2?url';
 
 interface Props {
   title: string;
@@ -25,8 +28,9 @@ const apiBase = import.meta.env.PUBLIC_API_BASE ?? '';
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="format-detection" content="telephone=no" />
     <meta name="color-scheme" content="dark light" />
-    <!-- Set below to the top bar's colour for the theme in use; theme.ts keeps it in step. -->
-    <meta name="theme-color" content="#18191b" />
+    <!-- Set below to the page's colour for the theme in use; theme.ts keeps it in step. -->
+    <meta name="theme-color" content="#161718" />
+    <link rel="preload" href={interFontUrl} as="font" type="font/woff2" crossorigin />
     <!-- The .ico (16/32/48 px) serves browsers without SVG favicons; home screens need raster icons. -->
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -64,9 +68,8 @@ const apiBase = import.meta.env.PUBLIC_API_BASE ?? '';
         };
         applyBody();
 
-        // Navbar config: loaded synchronously so operator custom CSS / JS is
-        // in place before first paint and before DOMContentLoaded.
-        var glass = false;
+        // Site config: loaded synchronously so the tab title and icon are
+        // right before first paint, and the page scripts find it ready.
         var site = 'Pulse-DS';
         try {
           var xhr = new XMLHttpRequest();
@@ -95,23 +98,6 @@ const apiBase = import.meta.env.PUBLIC_API_BASE ?? '';
                 if (touch) touch.href = logo;
               }
             }
-            if (cfg.show_glass) html.classList.add('glass-enabled');
-            glass = !!cfg.show_glass;
-            if (cfg.custom_css && String(cfg.custom_css).trim()) {
-              var st = document.createElement('style');
-              st.setAttribute('data-custom-css', '');
-              st.textContent = cfg.custom_css;
-              document.head.appendChild(st);
-            }
-            if (cfg.custom_js && String(cfg.custom_js).trim()) {
-              // Served by this origin as plain JavaScript (the server strips
-              // legacy <script> wrappers), so it passes the content security
-              // policy; inline injection would not.
-              var s = document.createElement('script');
-              s.src = '/api/custom/script.js';
-              s.async = false;
-              document.head.appendChild(s);
-            }
           }
         } catch (e) {}
 
@@ -122,12 +108,16 @@ const apiBase = import.meta.env.PUBLIC_API_BASE ?? '';
         document.title = pageName ? pageName[lang === 'zh' ? 1 : 0] + ' · ' + site : site;
 
         // Browser chrome (the iPhone status bar, Safari's tinted tab bar)
-        // takes the top bar's colour for the theme chosen here, not the OS's;
-        // the login page has no top bar, so there it takes the page's.
-        // theme.ts measures the same colours once the page exists.
+        // takes the top bar's colour for the theme chosen here, not the OS's:
+        // the card colour. The login page has no bar: its ground. theme.ts
+        // measures the same colour once the page exists.
         var tc = document.querySelector('meta[name="theme-color"]');
-        var colours = theme === 'dark' ? (glass ? ['#121218', '#0d0d12'] : ['#18191b', '#121214']) : glass ? ['#fcfcfe', '#f4f4f9'] : ['#ffffff', '#f6f6f7'];
-        if (tc) tc.setAttribute('content', colours[html.getAttribute('data-page') === 'login' ? 1 : 0]);
+        if (tc) {
+          var dark = theme === 'dark';
+          tc.setAttribute('content', html.getAttribute('data-page') === 'login'
+            ? (dark ? '#161718' : '#fafafa')
+            : dark ? '#191a1b' : '#ffffff');
+        }
       })();
     </script>
   </head>

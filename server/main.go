@@ -124,6 +124,13 @@ type SystemMetric struct {
 	// every client write path preserves the stored values.
 	HideOnHome bool `json:"hide_on_home,omitempty"`
 	HideTCPing bool `json:"hide_tcping,omitempty"`
+	// MuteAlerts silences this host's notifications (planned work); its
+	// events are still logged. Admin-only like the toggles above, and kept
+	// out of the public view.
+	MuteAlerts bool `json:"mute_alerts,omitempty"`
+	// Seconds since the host booted, as last reported (Time is the same,
+	// formatted). The alert engine compares boot times to notice reboots.
+	UptimeSecs int64 `json:"uptime_secs,omitempty"`
 	// Dedicated-server hardware snapshot (latest, optional) and the verdict
 	// the server derived from it. See hardware.go.
 	Hardware       *HardwareInfo `json:"hardware,omitempty"`
@@ -432,6 +439,7 @@ type metricPayload struct {
 	// pushes, older admin UIs) is distinguishable from an explicit false.
 	HideOnHome *bool `json:"hide_on_home,omitempty"`
 	HideTCPing *bool `json:"hide_tcping,omitempty"`
+	MuteAlerts *bool `json:"mute_alerts,omitempty"`
 	// Optional hardware snapshot from dedicated-server agents.
 	Hardware *HardwareInfo `json:"hardware,omitempty"`
 }
@@ -1220,32 +1228,6 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
-	// Custom CSS endpoint - returns user's custom CSS
-	mux.HandleFunc("/api/custom/style.css", func(w http.ResponseWriter, r *http.Request) {
-		config, err := store.GetNavbarConfig()
-		if err != nil || config.CustomCSS == "" {
-			w.Header().Set("Content-Type", "text/css")
-			w.Write([]byte("/* No custom CSS */"))
-			return
-		}
-		w.Header().Set("Content-Type", "text/css")
-		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-		w.Write([]byte(config.CustomCSS))
-	})
-
-	// Custom JS endpoint - returns user's custom JS
-	mux.HandleFunc("/api/custom/script.js", func(w http.ResponseWriter, r *http.Request) {
-		config, err := store.GetNavbarConfig()
-		if err != nil || config.CustomJS == "" {
-			w.Header().Set("Content-Type", "application/javascript")
-			w.Write([]byte("// No custom JS"))
-			return
-		}
-		w.Header().Set("Content-Type", "application/javascript")
-		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-		w.Write([]byte(scriptBodies(config.CustomJS)))
-	})
-
 	mux.HandleFunc("/api/navbar/config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			handleGetNavbarConfig(store, w, r)
@@ -1334,6 +1316,19 @@ func main() {
 		}
 	})
 
+	// Alerts: settings, a test message, the event log; and the hardware
+	// inventory as CSV. All admin-only (see alerts.go, inventory.go).
+	mux.HandleFunc("/api/admin/alerts", func(w http.ResponseWriter, r *http.Request) {
+		handleAdminAlerts(store, w, r)
+	})
+	mux.HandleFunc("/api/admin/alerts/test", handleAdminAlertTest)
+	mux.HandleFunc("/api/admin/events", func(w http.ResponseWriter, r *http.Request) {
+		handleAdminEvents(store, w, r)
+	})
+	mux.HandleFunc("/api/admin/inventory", func(w http.ResponseWriter, r *http.Request) {
+		handleAdminInventory(store, w, r)
+	})
+
 	// Admin-only runtime introspection endpoint.
 	mux.HandleFunc("/api/admin/runtime", func(w http.ResponseWriter, r *http.Request) {
 		if !isAuthenticated(r) {
@@ -1378,6 +1373,8 @@ func main() {
 	// store.Close by issuing db.Update/db.View calls on a closing DB, which
 	// can cause half-written transactions (one of the failure modes that
 	// contributed to the previous bbolt "invalid freelist page" corruption).
+	alerts = newAlertEngine(rootCtx, store, time.Now())
+	go alerts.run()
 	go startClientPolling(rootCtx, store, broker, clientRegistry, ipCache)
 	go startTCPingPolling(rootCtx, clientRegistry, store)
 	go startTCPingCleanup(rootCtx, store)
@@ -1477,6 +1474,12 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("⚠️  HTTP shutdown returned: %v", err)
 	}
+
+	// Alert sends in flight were cancelled with rootCtx. The channel senders
+	// stop, and a message whose sends all finished records its outcome; one
+	// cut short stays pending in the event log and goes out at the next
+	// start (marked as late) if it is under an hour old.
+	alerts.wait(3 * time.Second)
 
 	// Now that no handler can be issuing new db.Update calls, it is safe to
 	// close the bbolt DB. Closing bbolt flushes in-flight writes and releases
@@ -1844,6 +1847,7 @@ func buildMetricsSnapshot(store *Store, registry *ClientRegistry, authenticated 
 			metrics[i].IPv4 = ""
 			metrics[i].IPv6 = ""
 			metrics[i].Secret = ""
+			metrics[i].MuteAlerts = false
 			metrics[i].Hardware = maskHardwareForPublic(metrics[i].Hardware)
 		}
 	}
@@ -1878,10 +1882,16 @@ func broadcastMetricsSnapshot(store *Store, registry *ClientRegistry, broker *SS
 	//   * IPv4 / IPv6 / Secret are plain strings (value copy)
 	//   * TCPingData (map) and Tags (slice) are NOT mutated here; they are
 	//     read-only for the marshaller, and we never touch them.
+	builtAt := time.Now()
 	adminMetrics, err := buildMetricsSnapshot(store, registry, true)
 	if err != nil {
 		log.Printf("⚠️  broadcastMetricsSnapshot: snapshot failed: %v", err)
 		return
+	}
+	// The alert engine judges the same snapshot every viewer is sent, as of
+	// when it was built: of two broadcasts racing, the older snapshot loses.
+	if alerts != nil {
+		alerts.observe(adminMetrics, builtAt)
 	}
 
 	// Frames carry no hardware inventory (see streamMetric), so the public
@@ -1892,6 +1902,7 @@ func broadcastMetricsSnapshot(store *Store, registry *ClientRegistry, broker *SS
 		publicMetrics[i].IPv4 = ""
 		publicMetrics[i].IPv6 = ""
 		publicMetrics[i].Secret = ""
+		publicMetrics[i].MuteAlerts = false
 	}
 
 	// "view" tells the subscriber which masking it received. The admin
@@ -2211,13 +2222,16 @@ func handleIngestMetric(store *Store, broker *SSEBroker, w http.ResponseWriter, 
 		if payload.HideTCPing != nil {
 			metric.HideTCPing = *payload.HideTCPing
 		}
+		if payload.MuteAlerts != nil {
+			metric.MuteAlerts = *payload.MuteAlerts
+		}
 		// Keep existing order, updatedAt, and secret
 	} else {
 		// Either from client, or new system from admin page
 		// Preserve existing values for new fields if updating existing system
 		var cpuModel, memoryInfo, swapInfo, diskInfo, secret string
 		var tags []string
-		var hideOnHome, hideTCPing bool
+		var hideOnHome, hideTCPing, muteAlerts bool
 		var tcpingData map[string]TCPingTargetData
 		if existing != nil {
 			cpuModel = existing.CPUModel
@@ -2227,6 +2241,7 @@ func handleIngestMetric(store *Store, broker *SSEBroker, w http.ResponseWriter, 
 			tags = existing.Tags
 			hideOnHome = existing.HideOnHome
 			hideTCPing = existing.HideTCPing
+			muteAlerts = existing.MuteAlerts
 			// Preserve existing tcping data map
 			if existing.TCPingData != nil {
 				tcpingData = make(map[string]TCPingTargetData)
@@ -2259,6 +2274,9 @@ func handleIngestMetric(store *Store, broker *SSEBroker, w http.ResponseWriter, 
 			}
 			if payload.HideTCPing != nil {
 				hideTCPing = *payload.HideTCPing
+			}
+			if payload.MuteAlerts != nil {
+				muteAlerts = *payload.MuteAlerts
 			}
 		}
 		// Use payload values if provided, otherwise keep existing or use empty string
@@ -2305,11 +2323,14 @@ func handleIngestMetric(store *Store, broker *SSEBroker, w http.ResponseWriter, 
 			Secret:             secret,
 			HideOnHome:         hideOnHome,
 			HideTCPing:         hideTCPing,
+			MuteAlerts:         muteAlerts,
 		}
 		if isFromClient {
+			metric.UptimeSecs = payload.Uptime
 			applyHardware(&metric, payload.Hardware, existing)
 		} else if existing != nil {
 			metric.Hardware, metric.Health, metric.HealthIssues, metric.HealthIssuesEN, metric.HealthCritical = existing.Hardware, existing.Health, existing.HealthIssues, existing.HealthIssuesEN, existing.HealthCritical
+			metric.UptimeSecs = existing.UptimeSecs
 		}
 	}
 
@@ -2347,8 +2368,10 @@ func handleIngestMetric(store *Store, broker *SSEBroker, w http.ResponseWriter, 
 	responseMetric := metric
 	authenticated := isAuthenticated(r)
 	if !authenticated {
-		// Unauthenticated users should never see secret
+		// Unauthenticated users (agents on this legacy path) never see the
+		// secret, nor whether the admin muted the host's alerts.
 		responseMetric.Secret = ""
+		responseMetric.MuteAlerts = false
 	}
 	// Authenticated admin users can see secret for generating install commands
 
@@ -2844,6 +2867,8 @@ func handleClientPush(store *Store, registry *ClientRegistry, ipCache *IPCountry
 		Secret:             dbSecret,
 		HideOnHome:         existing.HideOnHome,
 		HideTCPing:         existing.HideTCPing,
+		MuteAlerts:         existing.MuteAlerts,
+		UptimeSecs:         payload.Uptime,
 	}
 	applyHardware(&metric, payload.Hardware, existing)
 
@@ -3154,9 +3179,15 @@ func markSystemAsOffline(store *Store, broker *SSEBroker, systemID string) {
 		// Set UpdatedAt far enough in the past so handleListMetrics'
 		// pull-mode threshold (5 s) treats this system as offline.
 		// Using -13 s provides plenty of margin and also covers the
-		// not-in-registry fallback threshold (12 s).
+		// not-in-registry fallback threshold (12 s). It only ever moves a
+		// real report back: a host that never reported keeps its zero time
+		// (the alert engine reads that as "nothing to watch yet", and a
+		// made-up last report would page its outage), and an older report
+		// keeps its true time (the outage's "last report").
 		existing.Alert = true
-		existing.UpdatedAt = time.Now().UTC().Add(-13 * time.Second)
+		if back := time.Now().UTC().Add(-13 * time.Second); !existing.UpdatedAt.IsZero() && existing.UpdatedAt.After(back) {
+			existing.UpdatedAt = back
+		}
 		store.Upsert(*existing) //nolint:errcheck
 	}
 }
@@ -3423,7 +3454,7 @@ func pollClient(store *Store, client *ClientInfo, ipCache *IPCountryCache) bool 
 	name := client.Name // Default to client name if not in database
 	var tcpingData map[string]TCPingTargetData
 	var tags []string
-	var hideOnHome, hideTCPing bool
+	var hideOnHome, hideTCPing, muteAlerts bool
 	// Update secret from database (will be synced to registry cache)
 	if existing != nil {
 		order = existing.Order
@@ -3431,6 +3462,7 @@ func pollClient(store *Store, client *ClientInfo, ipCache *IPCountryCache) bool 
 		name = existing.Name
 		hideOnHome = existing.HideOnHome
 		hideTCPing = existing.HideTCPing
+		muteAlerts = existing.MuteAlerts
 		// CRITICAL: Preserve tags and secret from database (client should never override these)
 		tags = existing.Tags
 		secret = existing.Secret
@@ -3441,12 +3473,6 @@ func pollClient(store *Store, client *ClientInfo, ipCache *IPCountryCache) bool 
 				tcpingData[k] = v
 			}
 		}
-	}
-
-	// Check if system was previously offline and is now back online
-	wasOffline := false
-	if existing != nil && existing.Alert {
-		wasOffline = true
 	}
 
 	// Client is sending data, so system is definitely online
@@ -3482,11 +3508,10 @@ func pollClient(store *Store, client *ClientInfo, ipCache *IPCountryCache) bool 
 		Secret:             secret, // CRITICAL: Preserve secret from database
 		HideOnHome:         hideOnHome,
 		HideTCPing:         hideTCPing,
+		MuteAlerts:         muteAlerts,
+		UptimeSecs:         payload.Uptime,
 	}
 	applyHardware(&metric, payload.Hardware, existing)
-
-	// If system was offline and is now online, log the reconnection
-	_ = wasOffline // Can be used for notifications in the future
 
 	// Agent write: admin-owned fields are merged from the stored record
 	// inside the transaction so a concurrent admin edit is never reverted.
@@ -3642,8 +3667,13 @@ func applyHardware(metric *SystemMetric, incoming *HardwareInfo, existing *Syste
 		incoming = nil
 	}
 	if incoming != nil {
-		if incoming.CollectedAt.IsZero() {
-			incoming.CollectedAt = time.Now().UTC()
+		// The agent sends each snapshot once, seconds after collecting it, so
+		// a stamp more than two minutes off this server's clock is the agent's
+		// clock being wrong. The stamp is what "hardware data is N min old"
+		// is measured from: a skewed agent would carry that warning (and its
+		// alert) forever, or hide a collector that hung.
+		if now := time.Now().UTC(); incoming.CollectedAt.IsZero() || incoming.CollectedAt.After(now.Add(hardwareClockSlack)) || incoming.CollectedAt.Before(now.Add(-hardwareClockSlack)) {
+			incoming.CollectedAt = now
 		}
 		var prev *HardwareInfo
 		if existing != nil {
@@ -4068,28 +4098,10 @@ func contentSecurityPolicy() string {
 		}
 		cspValue = "default-src 'self'; script-src " + scriptSrc +
 			"; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:" +
-			"; connect-src 'self' https://api.iconify.design; worker-src 'self'; frame-ancestors 'self'" +
+			"; connect-src 'self'; worker-src 'self'; frame-ancestors 'self'" +
 			"; base-uri 'self'; form-action 'self'; object-src 'none'"
 	})
 	return cspValue
-}
-
-// scriptBodies turns a custom-JS value that was saved with <script> wrappers
-// (older admin pages did that) into plain JavaScript; values without tags are
-// returned unchanged. The page loads the result as /api/custom/script.js.
-func scriptBodies(js string) string {
-	re := regexp.MustCompile(`(?is)<script(?:\s[^>]*)?>(.*?)</script>`)
-	parts := re.FindAllStringSubmatch(js, -1)
-	if len(parts) == 0 {
-		return js
-	}
-	out := make([]string, 0, len(parts))
-	for _, m := range parts {
-		if body := strings.TrimSpace(m[1]); body != "" {
-			out = append(out, body)
-		}
-	}
-	return strings.Join(out, "\n")
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -4510,10 +4522,7 @@ func handleGetNavbarConfig(store *Store, w http.ResponseWriter, r *http.Request)
 		publicConfig := NavbarConfig{
 			Text:        config.Text,
 			Logo:        config.Logo,
-			CustomCSS:   config.CustomCSS,   // Public: used for page styling
-			CustomJS:    config.CustomJS,    // Public: used for page functionality
 			ShowTraffic: config.ShowTraffic, // Public: controls traffic display in detail section
-			ShowGlass:   config.ShowGlass,   // Public: controls glassmorphism effect
 			HideTags:    config.HideTags,    // Public: Hotaru-compatible display flag
 			HideCards:   config.HideCards,   // Public: Hotaru-compatible display flag
 			// SharedSecret is intentionally omitted for security
@@ -4533,10 +4542,8 @@ func handleSetNavbarConfig(store *Store, w http.ResponseWriter, r *http.Request)
 	}
 
 	defer r.Body.Close()
-	// NavbarConfig includes CustomCSS and CustomJS, which are free-form
-	// text entered by the admin. 1 MB accommodates even the hairy real-world
-	// custom stylesheets (minified bootstrap is ~160 KB, full theme kits
-	// rarely exceed a few hundred KB) while still capping a runaway request.
+	// The site name, logo (a URL or an SVG / data URI) and display flags; the
+	// logo may be an inline image, so the limit stays generous.
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var config NavbarConfig
 	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {

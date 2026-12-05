@@ -1,0 +1,9 @@
+Icons shipped with the dashboard (regenerate with scripts/sync-icons.mjs).
+
+flags/  Emoji One (v1) by Emoji One — CC BY-SA 4.0
+        https://github.com/joypixels/emojione-legacy
+        https://creativecommons.org/licenses/by-sa/4.0/
+        Flags whose drawing exceeds 32 KB are rendered to 64 px PNG
+        files, shared under the same licence.
+os/     Simple Icons — CC0 1.0
+        https://github.com/simple-icons/simple-icons

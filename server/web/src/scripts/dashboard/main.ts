@@ -1,18 +1,25 @@
 /**
  * Public dashboard controller: auth gate, SSE stream, list reconciliation,
- * filters / sort / search, stat tiles and the detail dialog.
+ * the summary, filter, view menu and sortable headings, and the detail
+ * dialog.
  */
 import { applyI18n, getLang, t, tn } from '../core/i18n';
 import { copyText, debounce, esc, flashCopied, sepsText } from '../core/dom';
 import { HttpError, SSEClient, adminToken, apiBase, errorText, getJSON, navbarConfig, redirectToLogin, shareToken } from '../core/api';
-import { hydrateRemoteIcons, icon } from '../core/icons';
+import { icon } from '../core/icons';
 import { menuButton } from '../core/menu';
+import { beat } from '../core/nav';
+import { OPTIONAL_COLS, type OptionalCol } from './columns';
 import { DetailDialog, idFromHash } from './detail';
 import { renderRow, patchRow } from './row';
-import { matchesFilter, matchesQuery, normalize, rememberHardware, sortServers, type FilterKey, type Server, type SortField } from './state';
+import { SORT_FIELDS, firstDir, matchesFilter, matchesQuery, normalize, rememberHardware, sortServers, type FilterKey, type Server, type SortField } from './state';
 import { getTCPingConfig, invalidateTCPingConfig } from './tcping';
 
+// What the view menu sets, kept for the next visit (the status filter is not:
+// a page that opens on "offline only" looks broken).
 const SORT_KEY = 'pulse.sort';
+const LAYOUT_KEY = 'pulse.layout';
+const COLUMNS_KEY = 'pulse.columns';
 
 interface RowEntry {
   el: HTMLElement;
@@ -27,6 +34,8 @@ const state = {
   query: '',
   sort: 'default' as SortField,
   dir: 'asc' as 'asc' | 'desc',
+  layout: 'table' as 'table' | 'cards',
+  hidden: new Set<OptionalCol>(),
   showTags: true,
   showCards: true,
   showTraffic: false,
@@ -97,7 +106,6 @@ function revealPage(): void {
   const gateEl = document.getElementById('gate');
   const page = document.getElementById('page');
   if (page) page.hidden = false;
-  fitSearchPlaceholder();
   if (gateEl) {
     gateEl.style.pointerEvents = 'none';
     gateEl.style.opacity = '0';
@@ -114,36 +122,52 @@ function computeView(): void {
   state.view = sortServers(filtered, state.sort, state.dir);
 }
 
+/**
+ * DS's overview tiles above the list: the fleet (dedicated, VPS, waiting for
+ * an agent), online, offline and hardware alerts, from the same list as the
+ * rows. Each tile filters the list; the status choices in the view menu
+ * carry the same counts.
+ */
 function renderStats(): void {
   const total = state.all.length;
-  const online = state.all.filter((s) => s.online).length;
-  const offline = total - online;
+  const online = state.all.filter((s) => matchesFilter(s, 'online')).length;
+  const offline = state.all.filter((s) => matchesFilter(s, 'offline')).length;
   const crit = state.all.filter((s) => s.health === 'critical').length;
   const warn = state.all.filter((s) => s.health === 'warn').length;
-  const withHw = state.all.filter((s) => s.hasHw).length;
-  const ds = state.all.filter((s) => s.type === 'DS').length;
-  const vps = state.all.filter((s) => s.type === 'VPS').length;
+  const counts: Record<string, number> = { all: total, online, offline, attention: crit + warn };
+  document.querySelectorAll<HTMLElement>('[data-count]').forEach((c) => {
+    const v = String(counts[c.dataset.count || ''] ?? '');
+    if (c.textContent !== v) c.textContent = v;
+  });
+  const strip = document.getElementById('stats');
+  if (!strip) return;
+  // Until the first snapshot the tiles keep their dashes (and their height);
+  // with no hosts at all the strip gives way to the empty state below.
+  strip.hidden = !state.showCards || (state.rendered && total === 0);
+  if (!state.rendered) return;
   const set = (k: string, v: string) => {
-    const e = document.querySelector<HTMLElement>(`[data-stat="${k}"]`);
+    const e = strip.querySelector<HTMLElement>(`[data-stat="${k}"]`);
     if (!e || e.textContent === v) return;
     e.textContent = v;
     if (k.endsWith('-sub')) e.title = v;
   };
-  // "独服 14 台 · VPS 3 台 · 等待探针 1 台" may wrap on a phone, but only
+  // "独服 14 台 · VPS 3 台 · 等待接入 1 台" may wrap on a narrow tile, but only
   // between parts and with no separator left at a line end (see .seps).
   const setParts = (k: string, parts: string[]) => {
-    const e = document.querySelector<HTMLElement>(`[data-stat="${k}"]`);
+    const e = strip.querySelector<HTMLElement>(`[data-stat="${k}"]`);
     const text = parts.filter(Boolean).join(' · ');
     if (!e || e.getAttribute('data-text') === text) return;
     e.setAttribute('data-text', text);
     e.innerHTML = sepsText(parts);
     e.title = text;
   };
-  set('total', String(total));
-  // The parts add up to the total: hosts still waiting for their agent have no
+  // The parts add up to the total: a host still waiting for its agent has no
   // type yet, and an agent may report a type that is neither DS nor VPS.
-  const pending = state.all.filter((s) => !s.reported && s.type !== 'DS' && s.type !== 'VPS').length;
+  const pending = state.all.filter((s) => !s.reported).length;
+  const ds = state.all.filter((s) => s.reported && s.type === 'DS').length;
+  const vps = state.all.filter((s) => s.reported && s.type === 'VPS').length;
   const other = total - ds - vps - pending;
+  set('total', String(total));
   setParts('total-sub', [
     ds ? t('dash.stat.dsCount', { n: ds }) : '',
     vps ? t('dash.stat.vpsCount', { n: vps }) : '',
@@ -151,35 +175,34 @@ function renderStats(): void {
     pending ? t('dash.stat.pendingCount', { n: pending }) : '',
   ]);
   set('online', String(online));
-  set('online-sub', total ? `${Math.round((online / Math.max(1, total)) * 100)}%` : '');
+  set('online-sub', total ? `${Math.round((online / total) * 100)}%` : '');
   set('offline', String(offline));
-  const offNames = state.all.filter((s) => !s.online).map((s) => s.name);
+  const offNames = state.all.filter((s) => matchesFilter(s, 'offline')).map((s) => s.name);
   const sep = getLang() === 'zh' ? '、' : ', ';
   set('offline-sub', offNames.length ? (offNames.length <= 2 ? offNames.join(sep) : `${offNames[0]} +${offNames.length - 1}`) : '');
   set('attention', String(crit + warn));
+  const withHw = state.all.filter((s) => s.hasHw).length;
   setParts('attention-sub', (crit + warn ? tn('dash.stat.attentionSub', warn, { crit, warn }) : withHw ? t('dash.stat.allGood') : t('dash.stat.noHardware')).split(' · '));
-  document.querySelector<HTMLElement>('[data-stat="offline"]')?.classList.toggle('is-nonzero', offline > 0);
-  const attVal = document.querySelector<HTMLElement>('[data-stat="attention"]');
-  if (attVal) attVal.classList.toggle('is-nonzero', crit + warn > 0);
-  const att = document.querySelector<HTMLElement>('[data-filter="attention"]');
+  strip.querySelector('[data-stat="offline"]')?.classList.toggle('is-nonzero', offline > 0);
+  strip.querySelector('[data-stat="attention"]')?.classList.toggle('is-nonzero', crit + warn > 0);
+  const att = strip.querySelector<HTMLElement>('[data-filter="attention"]');
   if (att) {
     att.classList.toggle('tone-crit', crit > 0);
     att.classList.toggle('tone-warn', crit === 0);
   }
-  document.querySelectorAll<HTMLElement>('[data-filter]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.filter === state.filter)));
-  const stats = document.getElementById('stats');
-  if (stats) stats.hidden = !state.showCards;
+  strip.querySelectorAll<HTMLElement>('[data-filter]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.filter === state.filter)));
 }
 
+/** An empty list, a filter that leaves nothing, a failed load: an icon, a line, what to do next. */
 function emptyHtml(kind: 'none' | 'filtered' | 'error', msg = ''): string {
   if (kind === 'error') {
-    return `<div class="py-16 text-center"><div class="inline-flex w-11 h-11 items-center justify-center rounded-xl subcard mb-3 text-[var(--crit)]">${icon('alert-circle', 20)}</div><div class="text-[14px] font-semibold">${esc(t('dash.error.title'))}</div><div class="text-[12px] t-3 mt-1">${esc(msg)}</div><button type="button" class="btn btn-sm mt-4" data-retry>${icon('refresh', 13)}${esc(t('dash.error.retry'))}</button></div>`;
+    return `<div class="empty-state"><span class="empty-icon is-crit">${icon('alert-circle', 20)}</span><div class="empty-title">${esc(t('dash.error.title'))}</div><div class="empty-desc">${esc(msg)}</div><button type="button" class="btn btn-lg" data-retry>${icon('refresh', 16)}${esc(t('dash.error.retry'))}</button></div>`;
   }
   if (kind === 'filtered') {
-    return `<div class="py-16 text-center"><div class="inline-flex w-11 h-11 items-center justify-center rounded-xl subcard mb-3 t-3">${icon('filter', 20)}</div><div class="text-[14px] font-semibold">${esc(t('dash.empty.filtered'))}</div><button type="button" class="btn btn-sm mt-4" data-clear-filters>${esc(t('dash.empty.clear'))}</button></div>`;
+    return `<div class="empty-state"><span class="empty-icon">${icon('filter', 20)}</span><div class="empty-title">${esc(t('dash.empty.filtered'))}</div><button type="button" class="btn btn-lg" data-clear-filters>${esc(t('dash.empty.clear'))}</button></div>`;
   }
   // A fresh install shows this first: point the operator at the next step.
-  return `<div class="py-16 text-center"><div class="inline-flex w-11 h-11 items-center justify-center rounded-xl subcard mb-3 t-3">${icon('server', 20)}</div><div class="text-[14px] font-semibold">${esc(t('dash.empty.title'))}</div><div class="text-[12px] t-3 mt-1">${esc(t('dash.empty.desc'))}</div><a class="btn btn-sm mt-4" href="/admin">${icon('plus', 14)}<span>${esc(t('dash.empty.add'))}</span></a></div>`;
+  return `<div class="empty-state"><span class="empty-icon">${icon('server', 20)}</span><div class="empty-title">${esc(t('dash.empty.title'))}</div><div class="empty-desc">${esc(t('dash.empty.desc'))}</div><a class="btn btn-lg" href="/admin">${icon('plus', 16)}<span>${esc(t('dash.empty.add'))}</span></a></div>`;
 }
 
 function clearRows(): void {
@@ -191,6 +214,7 @@ function clearRows(): void {
 function paint(): void {
   computeView();
   renderStats();
+  syncFilterMenu();
   const opts = { showTags: state.showTags };
 
   if (state.all.length === 0) {
@@ -229,6 +253,16 @@ function paint(): void {
       if (first) {
         el.classList.add('rise-in');
         el.style.animationDelay = `${Math.min(i, 12) * 35}ms`;
+        // Once: a row that a re-sort moves is put back into the page, which
+        // would play the animation again (a flicker on every live re-order).
+        el.addEventListener(
+          'animationend',
+          () => {
+            el.classList.remove('rise-in');
+            el.style.animationDelay = '';
+          },
+          { once: true },
+        );
       }
       if (entry) {
         const had = focused && entry.el.contains(focused);
@@ -258,14 +292,14 @@ function paint(): void {
     body.replaceChildren(frag);
     if (focused && focused.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
   }
-  hydrateRemoteIcons(body);
 }
 
 function rerenderAll(): void {
   clearRows();
-  paint();
-  updateSortLabel();
   applyI18n(document);
+  paint();
+  syncSortUi();
+  setKbdHint();
 }
 
 /* ------------------------------------------------------------------ */
@@ -295,6 +329,7 @@ function ingest(list: any[]): void {
   state.byId = new Map(items.map((s) => [s.id, s]));
   state.rendered = true;
   paint();
+  beat();
   firstSnapshotDone();
   prefetchHardware();
   const openId = detail.openId;
@@ -322,6 +357,9 @@ async function loadOnce(): Promise<void> {
     }
     if (!state.rendered) {
       body.innerHTML = emptyHtml('error', errorText(err));
+      // No tiles of dashes over the error.
+      const strip = document.getElementById('stats');
+      if (strip) strip.hidden = true;
       firstSnapshotDone();
     }
   }
@@ -425,12 +463,28 @@ function refreshHost(id: string): void {
   if (detail.openId === id) detail.update(s);
 }
 
+/**
+ * DS's live indicator in the top bar: connecting, live, reconnecting, or
+ * disconnected once the stream has failed a few times in a row (see
+ * SSEClient). Only the loss is announced, not every reconnect.
+ */
 function setLive(stateName: string): void {
+  // The stream's state (connecting, live, reconnecting, offline) for custom code.
+  document.getElementById('monitor-root')?.setAttribute('data-live', stateName);
   const el = document.getElementById('live-indicator');
   const txt = document.getElementById('live-text');
-  if (!el) return;
-  el.setAttribute('data-state', stateName === 'connecting' ? 'reconnecting' : stateName);
-  if (txt) txt.textContent = stateName === 'live' ? t('live.live') : stateName === 'offline' ? t('live.offline') : t('live.reconnecting');
+  if (el) el.setAttribute('data-state', stateName);
+  if (txt) {
+    const key = stateName === 'live' ? 'live.live' : stateName === 'offline' ? 'live.offline' : stateName === 'connecting' ? 'live.connecting' : 'live.reconnecting';
+    // The key, not only the text: a change of language keeps the state.
+    txt.setAttribute('data-i18n', key);
+    txt.textContent = t(key);
+  }
+  const sr = document.getElementById('live-sr');
+  if (sr) {
+    const msg = stateName === 'offline' ? t('live.lost') : '';
+    if (sr.textContent !== msg) sr.textContent = msg;
+  }
 }
 
 let debouncedIngest: ((list: any[]) => void) | null = null;
@@ -460,97 +514,185 @@ function startStream(): void {
 /* ------------------------------------------------------------------ */
 /* Controls                                                             */
 /* ------------------------------------------------------------------ */
-function updateSortLabel(): void {
-  const label = document.getElementById('sort-label');
-  if (label) label.textContent = state.sort === 'default' ? t('dash.sort') : t('dash.sort.' + state.sort);
-  const dirIcon = document.getElementById('sort-dir');
-  if (dirIcon) {
-    dirIcon.hidden = state.sort === 'default';
-    dirIcon.innerHTML = icon(state.dir === 'asc' ? 'arrow-up' : 'arrow-down', 12);
+function save(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+function load(key: string): any {
+  try {
+    return JSON.parse(localStorage.getItem(key) || 'null');
+  } catch {
+    return null;
   }
-  // The chosen sort carries its direction; the default order has none, so it
-  // is simply ticked.
-  document.querySelectorAll<HTMLElement>('[data-sort]').forEach((b) => {
+}
+
+/**
+ * The sort, everywhere it shows: the column heading it is on (an arrow after
+ * its name, which the other headings show on hover; a screen reader hears
+ * the direction), and the view menu's choice.
+ */
+function syncSortUi(): void {
+  document.querySelectorAll<HTMLElement>('.sort-h').forEach((h) => {
+    const on = h.dataset.sort === state.sort;
+    h.dataset.active = String(on);
+    const arrow = h.querySelector<HTMLElement>('.sort-arrow');
+    if (arrow) arrow.innerHTML = icon(on ? (state.dir === 'asc' ? 'arrow-up' : 'arrow-down') : 'arrow-down-up', 14);
+    const sr = h.querySelector<HTMLElement>('.sort-state');
+    if (sr) sr.textContent = on ? `, ${t(state.dir === 'asc' ? 'dash.sort.ascShort' : 'dash.sort.descShort')}` : '';
+  });
+  // The chosen sort carries its direction; the default order is a dot.
+  document.querySelectorAll<HTMLElement>('#view-menu [data-sort]').forEach((b) => {
     const on = b.dataset.sort === state.sort;
     b.setAttribute('aria-checked', String(on));
     const mark = b.querySelector<HTMLElement>('.mark');
-    if (mark) mark.innerHTML = on ? icon(state.sort === 'default' ? 'check' : state.dir === 'asc' ? 'arrow-up' : 'arrow-down', 13) : '';
+    if (mark) mark.innerHTML = on ? (state.sort === 'default' ? '<span class="mark-dot"></span>' : icon(state.dir === 'asc' ? 'arrow-up' : 'arrow-down', 14)) : '';
   });
-  fitSearchPlaceholder();
 }
 
-let measureCtx: CanvasRenderingContext2D | null = null;
-
-/**
- * The search field is narrower on a phone, more so when the sort button
- * names a sort: a placeholder that no longer fits gives way to a shorter one
- * instead of being cut off mid-word.
- */
-function fitSearchPlaceholder(): void {
-  const input = document.getElementById('system-filter-input') as HTMLInputElement | null;
-  if (!input || !input.clientWidth) return;
-  const cs = getComputedStyle(input);
-  const room = input.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 2;
-  measureCtx ||= document.createElement('canvas').getContext('2d');
-  const options = [t('dash.search'), t('dash.searchShort'), t('dash.searchShortest')];
-  let text = options[options.length - 1];
-  if (measureCtx) {
-    measureCtx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-    text = options.find((o) => measureCtx!.measureText(o).width <= room) || text;
+function setSort(f: SortField, toggle: boolean): void {
+  if (toggle && f === state.sort && f !== 'default') state.dir = state.dir === 'asc' ? 'desc' : 'asc';
+  else {
+    state.sort = f;
+    state.dir = firstDir(f);
   }
-  if (input.placeholder !== text) input.placeholder = text;
+  save(SORT_KEY, { sort: state.sort, dir: state.dir });
+  syncSortUi();
+  paint();
+}
+
+function syncFilterMenu(): void {
+  document.querySelectorAll<HTMLElement>('#view-menu [data-filter]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.filter === state.filter)));
+}
+
+function setFilter(f: FilterKey): void {
+  state.filter = f;
+  paint();
+}
+
+/** Table or cards: the class on the content card, and the menu's choice. */
+function applyLayout(): void {
+  document.getElementById('monitor-root')?.classList.toggle('layout-cards', state.layout === 'cards');
+  document.querySelectorAll<HTMLElement>('#view-menu [data-layout]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.layout === state.layout)));
+}
+
+/** The fields the view menu hides: a class per column on the content card. */
+function applyColumns(): void {
+  const root = document.getElementById('monitor-root');
+  OPTIONAL_COLS.forEach((c) => root?.classList.toggle(`hide-col-${c}`, state.hidden.has(c)));
+  document.querySelectorAll<HTMLElement>('#view-menu [data-col]').forEach((b) => b.setAttribute('aria-checked', String(!state.hidden.has(b.dataset.col as OptionalCol))));
+}
+
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+
+/** The shortcut shown in the empty filter: ⌘ K on a Mac, Ctrl K elsewhere. */
+function setKbdHint(): void {
+  const mod = document.querySelector<HTMLElement>('[data-kbd-mod]');
+  if (mod) mod.textContent = IS_MAC ? '⌘' : 'Ctrl';
 }
 
 function setupControls(): void {
   const input = document.getElementById('system-filter-input') as HTMLInputElement | null;
+  const clear = document.getElementById('system-filter-clear');
+  const syncClear = () => {
+    if (clear && input) clear.hidden = !input.value;
+  };
+  const resetQuery = () => {
+    if (!input) return;
+    input.value = '';
+    state.query = '';
+    syncClear();
+    paint();
+  };
   if (input) {
     const apply = debounce(() => {
       state.query = input.value;
       paint();
     }, 120);
-    input.addEventListener('input', apply);
+    input.addEventListener('input', () => {
+      syncClear();
+      apply();
+    });
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        input.value = '';
-        state.query = '';
-        paint();
+      if (e.key === 'Escape' && input.value) {
+        e.preventDefault();
+        resetQuery();
       }
     });
   }
-  document.querySelectorAll<HTMLElement>('[data-filter]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const f = b.dataset.filter as FilterKey;
-      state.filter = state.filter === f && f !== 'all' ? 'all' : f;
-      paint();
-    });
+  clear?.addEventListener('click', () => {
+    resetQuery();
+    input?.focus();
+  });
+  // Ctrl K, ⌘ K or / (outside a field) go to the filter, as in Pulse.
+  document.addEventListener('keydown', (e) => {
+    if (!input || e.defaultPrevented || e.altKey) return;
+    const target = e.target as HTMLElement | null;
+    const typing = !!target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+    const combo = (e.key === 'k' || e.key === 'K') && (IS_MAC ? e.metaKey : e.ctrlKey) && !e.shiftKey;
+    const slash = e.key === '/' && !e.ctrlKey && !e.metaKey && !typing;
+    if (!combo && !slash) return;
+    // Not while a dialog is open: the filter is behind it.
+    if (document.querySelector('.modal-root:not([hidden])')) return;
+    e.preventDefault();
+    input.focus();
+    input.select();
+  });
+  setKbdHint();
+
+  // Each overview tile filters the list; again (or "total") shows all.
+  document.getElementById('stats')?.addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-filter]');
+    if (!b) return;
+    const f = b.dataset.filter as FilterKey;
+    setFilter(state.filter === f ? 'all' : f);
   });
 
-  const sortBtn = document.getElementById('sort-btn');
-  const menu = document.getElementById('sort-menu');
-  if (sortBtn && menu) {
-    menuButton(sortBtn, menu, (b) => {
-      const f = b.dataset.sort as SortField;
-      if (f === state.sort && f !== 'default') state.dir = state.dir === 'asc' ? 'desc' : 'asc';
-      else {
-        state.sort = f;
-        state.dir = f === 'cpu' || f === 'memory' || f === 'disk' || f === 'uptime' ? 'desc' : 'asc';
-      }
-      try {
-        localStorage.setItem(SORT_KEY, JSON.stringify({ sort: state.sort, dir: state.dir }));
-      } catch {}
-      updateSortLabel();
-      paint();
-    });
+  // Each column heading sorts by its column; again turns the order round.
+  document.querySelector('.srv-head')?.addEventListener('click', (e) => {
+    const h = (e.target as HTMLElement).closest<HTMLElement>('.sort-h');
+    if (h && h.dataset.sort) setSort(h.dataset.sort as SortField, true);
+  });
+
+  const viewBtn = document.getElementById('view-btn');
+  const viewMenu = document.getElementById('view-menu');
+  if (viewBtn && viewMenu) {
+    menuButton(
+      viewBtn,
+      viewMenu,
+      (b) => {
+        if (b.dataset.layout) {
+          state.layout = b.dataset.layout === 'cards' ? 'cards' : 'table';
+          save(LAYOUT_KEY, state.layout);
+          applyLayout();
+        } else if (b.dataset.filter) {
+          setFilter(b.dataset.filter as FilterKey);
+        } else if (b.dataset.sort) {
+          setSort(b.dataset.sort as SortField, true);
+        } else if (b.dataset.col) {
+          const c = b.dataset.col as OptionalCol;
+          if (state.hidden.has(c)) state.hidden.delete(c);
+          else state.hidden.add(c);
+          save(COLUMNS_KEY, [...state.hidden]);
+          applyColumns();
+        }
+      },
+      { keepOpen: true },
+    );
   }
-  try {
-    const saved = JSON.parse(localStorage.getItem(SORT_KEY) || 'null');
-    if (saved && typeof saved.sort === 'string') {
-      state.sort = saved.sort;
-      state.dir = saved.dir === 'desc' ? 'desc' : 'asc';
-    }
-  } catch {}
-  updateSortLabel();
-  window.addEventListener('resize', fitSearchPlaceholder);
+
+  const savedSort = load(SORT_KEY);
+  if (savedSort && SORT_FIELDS.includes(savedSort.sort)) {
+    state.sort = savedSort.sort;
+    state.dir = savedSort.dir === 'desc' ? 'desc' : 'asc';
+  }
+  state.layout = load(LAYOUT_KEY) === 'cards' ? 'cards' : 'table';
+  const savedCols = load(COLUMNS_KEY);
+  if (Array.isArray(savedCols)) savedCols.forEach((c) => OPTIONAL_COLS.includes(c) && state.hidden.add(c));
+  syncSortUi();
+  applyLayout();
+  applyColumns();
 
   body.addEventListener('click', async (e) => {
     const target = e.target as HTMLElement;
@@ -568,9 +710,7 @@ function setupControls(): void {
     }
     if (target.closest('[data-clear-filters]')) {
       state.filter = 'all';
-      state.query = '';
-      if (input) input.value = '';
-      paint();
+      resetQuery();
       return;
     }
     const row = target.closest<HTMLElement>('.srv-row');
@@ -593,8 +733,9 @@ async function boot(): Promise<void> {
   state.showTraffic = cfg.show_traffic === true;
   state.showTags = cfg.hide_tags !== true;
   state.showCards = cfg.hide_cards !== true;
-  const stats = document.getElementById('stats');
-  if (stats) stats.hidden = !state.showCards;
+  // Known before the page shows: the strip is there (or not) from the start.
+  const strip = document.getElementById('stats');
+  if (strip) strip.hidden = !state.showCards;
 
   detail = new DetailDialog({
     get: (id) => state.byId.get(id) || null,
@@ -639,12 +780,10 @@ async function boot(): Promise<void> {
     rerenderAll();
     const openId = detail.openId;
     if (openId) detail.update(state.byId.get(openId) || null);
-    setLive(document.getElementById('live-indicator')?.getAttribute('data-state') || 'live');
   });
   // A hidden tab pauses the stream and a visible one resumes it (SSEClient);
   // the snapshot sent on reconnect brings the page up to date.
   window.addEventListener('beforeunload', () => sse?.close());
-  document.documentElement.setAttribute('data-lang', getLang());
 
   const allowed = await gate();
   if (!allowed) {

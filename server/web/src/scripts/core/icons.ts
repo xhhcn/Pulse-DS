@@ -1,15 +1,33 @@
 /**
- * Inline icon set (Lucide outlines, 24×24) for markup rendered from JS,
- * plus the remote iconify loader used for OS logos and country flags.
+ * Inline icon set (Lucide outlines, 24×24) for markup rendered from JS, and
+ * the country flags and OS marks that ship with the page under /icons
+ * (scripts/sync-icons.mjs): no icon is ever fetched from another site.
  */
-import { sanitizeSvg } from './dom';
+import { FLAG_FILES, FLAG_NAMES, OS_FILES } from './icon-manifest';
 const P: Record<string, string> = {
   server: '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+  'server-off': '<path d="M7 2h13a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-5m-5 0L2.5 2.5C2 2 2 2.5 2 5v3a2 2 0 0 0 2 2zm12 7v-1a2 2 0 0 0-2-2h-1M4 14a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h16.5l1-.5l.5.5l-8-8zm2 4h.01M2 2l20 20"/>',
   activity: '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   'map-pin': '<path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/>',
   cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
-  memory: '<path d="M6 19v-3M10 19v-3M14 19v-3M18 19v-3M8 11V9M16 11V9M12 11V9"/><rect x="2" y="3" width="20" height="13" rx="2"/><path d="M2 12h20"/>',
+  memory: '<path d="M6 19v-3"/><path d="M10 19v-3"/><path d="M14 19v-3"/><path d="M18 19v-3"/><path d="M8 11V9"/><path d="M16 11V9"/><path d="M12 11V9"/><path d="M2 15h20"/><path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z"/>',
+  'ethernet-port': '<path d="m15 20 3-3h2a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2l3 3z"/><path d="M6 8v1"/><path d="M10 8v1"/><path d="M14 8v1"/><path d="M18 8v1"/>',
+  'log-in': '<path d="m10 17 5-5-5-5"/><path d="M15 12H3"/><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>',
+  'arrow-left': '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
+  'bell-off': '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>',
+  sheet: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>',
+  send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
+  history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  'clock-arrow-up': '<path d="M13.228 21.925A10 10 0 1 1 21.994 12.338"/><path d="M12 6v6l1.562.781"/><path d="m14 18 4-4 4 4"/><path d="M18 22v-8"/>',
+  'heart-pulse': '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27"/>',
+  'settings-2': '<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
+  'layout-grid': '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
+  'layout-list': '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/><path d="M14 4h7"/><path d="M14 9h7"/><path d="M14 15h7"/><path d="M14 20h7"/>',
+  'arrow-down-up': '<path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/>',
+  'moon-star': '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9"/><path d="M20 3v4"/><path d="M22 5h-4"/>',
+  'chart-line': '<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="m19 9-5 5-4-4-3 3"/>',
   'hard-drive': '<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>',
   network: '<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>',
   monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>',
@@ -53,7 +71,7 @@ const P: Record<string, string> = {
   box: '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
   terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
   info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
-  filter: '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+  filter: '<path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z"/>',
   radio: '<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>',
   zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
   wifi: '<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/>',
@@ -85,188 +103,75 @@ export function icon(name: string, size = 16, cls = ''): string {
 }
 
 /* ------------------------------------------------------------------ */
-/* Remote SVGs (iconify) with an in-memory cache. Cached entries render */
-/* synchronously; misses render a placeholder and fill in when fetched. */
+/* Country flags (Emoji One v1) and OS marks (Simple Icons)             */
 /* ------------------------------------------------------------------ */
-const svgCache = new Map<string, string | null>();
-const inflight = new Map<string, Promise<string | null>>();
-
-/*
- * Icons also survive in localStorage. Without that, every page load refetches
- * every flag and logo from the public CDN, so a dashboard that is kept open
- * and reloaded all day eventually gets rate-limited (the 429 carries no CORS
- * header, so the browser reports it as a cross-origin failure) and the whole
- * row of flags disappears. Only successful fetches are stored: a miss must
- * never be remembered, or one bad afternoon would blank an icon for weeks.
- */
-const STORE_KEY = 'pulse-icons-v1';
-const STORE_TTL = 30 * 24 * 3600 * 1000;
-const STORE_MAX = 300;
-type StoredIcon = { svg: string; t: number };
-let store: Record<string, StoredIcon> | null = null;
-
-function readStore(): Record<string, StoredIcon> {
-  if (store) return store;
-  store = {};
-  try {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, StoredIcon>;
-      const now = Date.now();
-      for (const [name, entry] of Object.entries(parsed)) {
-        if (entry && typeof entry.svg === 'string' && typeof entry.t === 'number' && now - entry.t < STORE_TTL) {
-          store[name] = entry;
-          // Seed the in-memory cache so the first render is synchronous.
-          if (!svgCache.has(name)) svgCache.set(name, entry.svg);
-        }
-      }
-    }
-  } catch {
-    // Private windows, disabled site data, corrupt entry: the CDN still works.
-  }
-  return store;
-}
-
-function persistIcon(name: string, svg: string): void {
-  try {
-    const s = readStore();
-    s[name] = { svg, t: Date.now() };
-    const names = Object.keys(s);
-    if (names.length > STORE_MAX) {
-      names.sort((a, b) => s[a].t - s[b].t).slice(0, names.length - STORE_MAX).forEach((n) => delete s[n]);
-    }
-    localStorage.setItem(STORE_KEY, JSON.stringify(s));
-  } catch {
-    // Over quota or unavailable: the in-memory cache still serves this page.
-  }
-}
-
-export function cachedSvg(name: string): string | null | undefined {
-  readStore();
-  return svgCache.get(name);
-}
-
-/** iconify names look like "logos:debian" or "flag:us-4x3"; anything else never becomes a URL. */
-const ICON_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*:[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
-export function fetchSvg(name: string): Promise<string | null> {
-  if (!ICON_NAME.test(name)) return Promise.resolve(null);
-  readStore();
-  if (svgCache.has(name)) return Promise.resolve(svgCache.get(name) ?? null);
-  const pending = inflight.get(name);
-  if (pending) return pending;
-  const p = (async () => {
-    try {
-      // Networks that cannot reach the icon CDN must not leave blank boxes
-      // around forever: give up after a few seconds and use the fallback.
-      const ac = new AbortController();
-      const timer = window.setTimeout(() => ac.abort(), 5000);
-      let res: Response;
-      try {
-        // The API serves "prefix/name.svg". It used to accept "prefix:name.svg"
-        // as well; that form now returns 404, which silently blanked every
-        // country flag and OS logo. ICON_NAME guarantees one colon and only
-        // [a-z0-9-] around it, so the split needs no further escaping.
-        const [prefix, glyph] = name.split(':');
-        res = await fetch(`https://api.iconify.design/${prefix}/${glyph}.svg?height=32`, { signal: ac.signal });
-      } finally {
-        window.clearTimeout(timer);
-      }
-      if (!res.ok) { svgCache.set(name, null); return null; }
-      let text = await res.text();
-      // Wordmarks (very wide viewBox) do not fit a square slot: prefer the
-      // set's "-icon" variant when one exists, otherwise let the caller
-      // fall back to its generic glyph.
-      const vb = text.match(/viewBox="\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)/);
-      if (vb && Number(vb[2]) > 0 && Number(vb[1]) / Number(vb[2]) > 1.6 && !name.endsWith('-icon')) {
-        const alt = await fetchSvg(name + '-icon');
-        svgCache.set(name, alt);
-        return alt;
-      }
-      // Normalise: let CSS size the glyph. The CDN response is third-party
-      // markup, so it is reduced to inert drawing before it can touch the DOM.
-      // Only the root's size: a shape's own width/height must stay.
-      text = text.replace(/<svg\b[^>]*>/, (root) => root.replace(/\s(?:width|height)="[^"]*"/g, ''));
-      const clean = sanitizeSvg(text);
-      svgCache.set(name, clean);
-      if (clean) persistIcon(name, clean);
-      return clean;
-    } catch {
-      svgCache.set(name, null);
-      return null;
-    } finally {
-      inflight.delete(name);
-    }
-  })();
-  inflight.set(name, p);
-  return p;
-}
-
-/** Fill every `[data-remote-icon]` under root whose SVG is not yet loaded. */
-export function hydrateRemoteIcons(root: ParentNode = document): void {
-  root.querySelectorAll<HTMLElement>('[data-remote-icon]').forEach((el) => {
-    const name = el.getAttribute('data-remote-icon') || '';
-    if (!name || el.getAttribute('data-loaded') === name) return;
-    const cached = svgCache.get(name);
-    if (cached) { el.innerHTML = cached; el.setAttribute('data-loaded', name); el.hidden = false; return; }
-    if (cached === null) {
-      applyFallback(el, name);
-      return;
-    }
-    fetchSvg(name).then((svg) => {
-      if (!el.isConnected || el.getAttribute('data-remote-icon') !== name) return;
-      if (svg) {
-        el.innerHTML = svg;
-        el.setAttribute('data-loaded', name);
-        el.hidden = false;
-      } else {
-        applyFallback(el, name);
-      }
-    });
-  });
-}
-
-function applyFallback(el: HTMLElement, name: string): void {
-  if (el.getAttribute('data-loaded') === name) return;
-  el.setAttribute('data-loaded', name);
-  const fb = el.getAttribute('data-fallback');
-  if (fb === 'text') {
-    // Replace the icon box with its title text (e.g. an unknown country code).
-    el.className = 'text-[12px] t-2 truncate';
-    el.textContent = el.getAttribute('title') || '';
-    el.hidden = false;
-    return;
-  }
-  if (fb) {
-    el.innerHTML = icon(fb, 18, 't-3');
-    el.hidden = false;
-  } else {
-    el.hidden = true; // nothing sensible to show: collapse instead of leaving a gap
-  }
-}
+// Words in front of a country's name that its flag's name leaves out.
+const NAME_PREFIXES = ['the ', 'republic of ', 'kingdom of ', 'state of ', 'federation of ', 'union of ', 'commonwealth of ', 'democratic republic of the ', 'democratic republic of ', "people's republic of ", 'republic of the ', 'united kingdom of '];
 
 /**
- * Remote icon placeholder. `fallback` is an inline icon name used when the
- * remote SVG cannot be fetched, or 'text' to fall back to the title text.
+ * The ISO 3166-1 code of a location as the agent or the server reports it:
+ * a code ("DE", "de") or a country's name ("Germany", "Hong Kong", "the
+ * United States", "Côte d'Ivoire"). Null when there is no flag for it.
  */
-export function remoteIconHtml(name: string, cls: string, title = '', fallback = ''): string {
-  const cached = svgCache.get(name);
-  const safeName = name.replace(/"/g, '');
-  const t = title ? ` title="${title.replace(/"/g, '&quot;')}"` : '';
-  const fb = fallback ? ` data-fallback="${fallback.replace(/"/g, '')}"` : '';
-  if (cached === null) {
-    if (fallback === 'text') return `<span class="text-[12px] t-2 truncate"${t}>${title.replace(/</g, '&lt;')}</span>`;
-    // No fallback: render nothing. An empty box here (a flag next to its
-    // country code, say) left a gap whenever the icon CDN was unreachable.
-    return fallback ? `<span class="${cls}"${t}>${icon(fallback, 18, 't-3')}</span>` : '';
+export function countryCode(location: unknown): string | null {
+  const raw = String(location || '').trim();
+  if (!raw) return null;
+  if (/^[A-Za-z]{2}$/.test(raw)) {
+    const code = raw.toUpperCase();
+    return FLAG_FILES[code] ? code : null;
   }
-  // Not loaded yet: keep the box collapsed so text around it does not gap.
-  return `<span class="${cls}" data-remote-icon="${safeName}"${cached ? ` data-loaded="${safeName}"` : ' hidden'}${t}${fb}>${cached || ''}</span>`;
+  let lower = raw.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const whole = FLAG_NAMES[slugOf(lower)];
+  if (whole && FLAG_FILES[whole]) return whole;
+  for (const p of NAME_PREFIXES) {
+    if (lower.startsWith(p)) {
+      lower = lower.slice(p.length);
+      break;
+    }
+  }
+  const code = FLAG_NAMES[slugOf(lower)];
+  return code && FLAG_FILES[code] ? code : null;
 }
 
-/* ------------------------------------------------------------------ */
-/* OS marks: single-colour Simple Icons glyphs, drawn in currentColor   */
-/* ------------------------------------------------------------------ */
+function slugOf(name: string): string {
+  return name
+    .replace(/&/g, ' and ')
+    .replace(/[’'.,()]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+/** A location's country in the page's language ("德国 (DE)"), for a flag's tooltip; the location as given otherwise. */
+const regionNames = new Map<string, Intl.DisplayNames | null>();
+export function locationTitle(location: unknown, lang: string): string {
+  const raw = String(location || '').trim();
+  const code = countryCode(raw);
+  if (!code) return raw;
+  if (!regionNames.has(lang)) {
+    let dn: Intl.DisplayNames | null = null;
+    try {
+      dn = new Intl.DisplayNames([lang], { type: 'region' });
+    } catch {
+      /* an old browser: the code alone */
+    }
+    regionNames.set(lang, dn);
+  }
+  let name = '';
+  try {
+    name = regionNames.get(lang)?.of(code) || '';
+  } catch {
+    /* not a region it knows */
+  }
+  return name && name !== code ? `${name} (${code})` : raw;
+}
+
+/** A location's flag as an image (empty when there is none). */
+export function flagHtml(location: unknown, cls = 'flag-icon'): string {
+  const code = countryCode(location);
+  if (!code) return '';
+  return `<img class="${cls}" src="/icons/flags/${FLAG_FILES[code]}" alt="" width="18" height="18" decoding="async" draggable="false">`;
+}
+
 // Matched against "<os name> <agent icon name>", most specific first: the
 // agent reports a generic penguin for Mint, Kali, Alpine and the like, and
 // older agents may send no icon at all, so the name decides when it can.
@@ -305,48 +210,20 @@ const OS_GLYPHS: Array<[RegExp, string]> = [
   [/linux/, 'linux'],
 ];
 
+/** The OS's glyph under /icons/os, or null when none is known. */
 export function osGlyph(os: unknown, agentIcon: unknown): string | null {
   const hay = `${String(os || '')} ${String(agentIcon || '')}`.toLowerCase();
-  for (const [re, glyph] of OS_GLYPHS) if (re.test(hay)) return `simple-icons:${glyph}`;
+  for (const [re, glyph] of OS_GLYPHS) if (re.test(hay)) return OS_FILES.has(glyph) ? glyph : null;
   return null;
 }
 
-/* ------------------------------------------------------------------ */
-/* Country flags (emojione-v1 set on iconify)                          */
-/* ------------------------------------------------------------------ */
-const CODE_TO_NAME: Record<string, string> = {
-  AD: 'andorra', AE: 'united-arab-emirates', AF: 'afghanistan', AG: 'antigua-and-barbuda', AI: 'anguilla', AL: 'albania', AM: 'armenia', AO: 'angola', AQ: 'antarctica', AR: 'argentina', AS: 'american-samoa', AT: 'austria', AU: 'australia', AW: 'aruba', AX: 'aland-islands', AZ: 'azerbaijan', BA: 'bosnia-and-herzegovina', BB: 'barbados', BD: 'bangladesh', BE: 'belgium', BF: 'burkina-faso', BG: 'bulgaria', BH: 'bahrain', BI: 'burundi', BJ: 'benin', BL: 'saint-barthelemy', BM: 'bermuda', BN: 'brunei', BO: 'bolivia', BQ: 'caribbean-netherlands', BR: 'brazil', BS: 'bahamas', BT: 'bhutan', BV: 'bouvet-island', BW: 'botswana', BY: 'belarus', BZ: 'belize', CA: 'canada', CC: 'cocos-islands', CD: 'congo-kinshasa', CF: 'central-african-republic', CG: 'congo-brazzaville', CH: 'switzerland', CI: 'cote-divoire', CK: 'cook-islands', CL: 'chile', CM: 'cameroon', CN: 'china', CO: 'colombia', CR: 'costa-rica', CU: 'cuba', CV: 'cape-verde', CW: 'curacao', CX: 'christmas-island', CY: 'cyprus', CZ: 'czech-republic', DE: 'germany', DJ: 'djibouti', DK: 'denmark', DM: 'dominica', DO: 'dominican-republic', DZ: 'algeria', EC: 'ecuador', EE: 'estonia', EG: 'egypt', EH: 'western-sahara', ER: 'eritrea', ES: 'spain', ET: 'ethiopia', FI: 'finland', FJ: 'fiji', FK: 'falkland-islands', FM: 'micronesia', FO: 'faroe-islands', FR: 'france', GA: 'gabon', GB: 'united-kingdom', GD: 'grenada', GE: 'georgia', GF: 'french-guiana', GG: 'guernsey', GH: 'ghana', GI: 'gibraltar', GL: 'greenland', GM: 'gambia', GN: 'guinea', GP: 'guadeloupe', GQ: 'equatorial-guinea', GR: 'greece', GS: 'south-georgia', GT: 'guatemala', GU: 'guam', GW: 'guinea-bissau', GY: 'guyana', HK: 'hong-kong-sar-china', HM: 'heard-island', HN: 'honduras', HR: 'croatia', HT: 'haiti', HU: 'hungary', ID: 'indonesia', IE: 'ireland', IL: 'israel', IM: 'isle-of-man', IN: 'india', IO: 'british-indian-ocean-territory', IQ: 'iraq', IR: 'iran', IS: 'iceland', IT: 'italy', JE: 'jersey', JM: 'jamaica', JO: 'jordan', JP: 'japan', KE: 'kenya', KG: 'kyrgyzstan', KH: 'cambodia', KI: 'kiribati', KM: 'comoros', KN: 'saint-kitts-and-nevis', KP: 'north-korea', KR: 'south-korea', KW: 'kuwait', KY: 'cayman-islands', KZ: 'kazakhstan', LA: 'laos', LB: 'lebanon', LC: 'saint-lucia', LI: 'liechtenstein', LK: 'sri-lanka', LR: 'liberia', LS: 'lesotho', LT: 'lithuania', LU: 'luxembourg', LV: 'latvia', LY: 'libya', MA: 'morocco', MC: 'monaco', MD: 'moldova', ME: 'montenegro', MF: 'saint-martin', MG: 'madagascar', MH: 'marshall-islands', MK: 'north-macedonia', ML: 'mali', MM: 'myanmar', MN: 'mongolia', MO: 'macau-sar-china', MP: 'northern-mariana-islands', MQ: 'martinique', MR: 'mauritania', MS: 'montserrat', MT: 'malta', MU: 'mauritius', MV: 'maldives', MW: 'malawi', MX: 'mexico', MY: 'malaysia', MZ: 'mozambique', NA: 'namibia', NC: 'new-caledonia', NE: 'niger', NF: 'norfolk-island', NG: 'nigeria', NI: 'nicaragua', NL: 'netherlands', NO: 'norway', NP: 'nepal', NR: 'nauru', NU: 'niue', NZ: 'new-zealand', OM: 'oman', PA: 'panama', PE: 'peru', PF: 'french-polynesia', PG: 'papua-new-guinea', PH: 'philippines', PK: 'pakistan', PL: 'poland', PM: 'saint-pierre-and-miquelon', PN: 'pitcairn', PR: 'puerto-rico', PS: 'palestine', PT: 'portugal', PW: 'palau', PY: 'paraguay', QA: 'qatar', RE: 'reunion', RO: 'romania', RS: 'serbia', RU: 'russia', RW: 'rwanda', SA: 'saudi-arabia', SB: 'solomon-islands', SC: 'seychelles', SD: 'sudan', SE: 'sweden', SG: 'singapore', SH: 'saint-helena', SI: 'slovenia', SJ: 'svalbard-and-jan-mayen', SK: 'slovakia', SL: 'sierra-leone', SM: 'san-marino', SN: 'senegal', SO: 'somalia', SR: 'suriname', SS: 'south-sudan', ST: 'sao-tome-and-principe', SV: 'el-salvador', SX: 'sint-maarten', SY: 'syria', SZ: 'eswatini', TC: 'turks-and-caicos', TD: 'chad', TF: 'french-southern-territories', TG: 'togo', TH: 'thailand', TJ: 'tajikistan', TK: 'tokelau', TL: 'timor-leste', TM: 'turkmenistan', TN: 'tunisia', TO: 'tonga', TR: 'turkey', TT: 'trinidad-and-tobago', TV: 'tuvalu', TW: 'taiwan', TZ: 'tanzania', UA: 'ukraine', UG: 'uganda', UM: 'us-outlying-islands', US: 'united-states', UY: 'uruguay', UZ: 'uzbekistan', VA: 'vatican-city', VC: 'saint-vincent-and-the-grenadines', VE: 'venezuela', VG: 'british-virgin-islands', VI: 'us-virgin-islands', VN: 'vietnam', VU: 'vanuatu', WF: 'wallis-and-futuna', WS: 'samoa', XK: 'kosovo', YE: 'yemen', YT: 'mayotte', ZA: 'south-africa', ZM: 'zambia', ZW: 'zimbabwe',
-};
-const SPECIAL: Record<string, string> = {
-  'hong kong': 'hong-kong-sar-china', hongkong: 'hong-kong-sar-china', 'hong kong sar': 'hong-kong-sar-china',
-  macau: 'macau-sar-china', macao: 'macau-sar-china', 'macau sar': 'macau-sar-china', 'macao sar': 'macau-sar-china',
-  usa: 'united-states', us: 'united-states', 'united states': 'united-states', uk: 'united-kingdom', 'united kingdom': 'united-kingdom',
-  uae: 'united-arab-emirates', korea: 'south-korea', 'south korea': 'south-korea', 'north korea': 'north-korea',
-  'czech republic': 'czech-republic', 'russian federation': 'russia', burma: 'myanmar', bosnia: 'bosnia-and-herzegovina',
-};
-
-export function flagIcon(location: unknown): string | null {
-  const raw = String(location || '').trim();
-  if (!raw) return null;
-  if (/^[A-Z]{2}$/.test(raw)) {
-    const n = CODE_TO_NAME[raw];
-    return n ? `emojione-v1:flag-for-${n}` : null;
-  }
-  let lower = raw.toLowerCase();
-  for (const p of ['the ', 'republic of ', 'kingdom of ', 'state of ', 'federation of ', 'union of ', 'commonwealth of ', 'democratic republic of the ', 'democratic republic of ', "people's republic of ", 'republic of the ', 'united states of ', 'united kingdom of ']) {
-    if (lower.startsWith(p)) { lower = lower.slice(p.length); break; }
-  }
-  if (SPECIAL[lower]) return `emojione-v1:flag-for-${SPECIAL[lower]}`;
-  const slug = lower.replace(/\s+/g, '-').replace(/,/g, '').replace(/--+/g, '-').replace(/^-|-$/g, '');
-  return slug ? `emojione-v1:flag-for-${slug}` : null;
-}
-
-export function cpuBrandIcon(model: unknown): string | null {
-  const m = String(model || '').toLowerCase();
-  if (!m) return null;
-  if (m.includes('apple')) return 'logos:apple';
-  if (m.includes('intel')) return 'logos:intel';
-  if (m.includes('amd') || m.includes('epyc') || m.includes('ryzen')) return 'logos:amd';
-  if (/arm|aarch64|cortex|neoverse|ampere|graviton|snapdragon|kirin|exynos|mediatek|dimensity|rockchip|allwinner|broadcom bcm/.test(m)) return 'logos:arm';
-  return null;
+/**
+ * An OS's mark in the text colour (the glyph is a mask over currentColor, so
+ * a black Apple or a dark-red Debian reads on both grounds), or a plain
+ * monitor when the system is not one of the known ones.
+ */
+export function osMarkHtml(os: unknown, agentIcon: unknown, size = 16): string {
+  const glyph = osGlyph(os, agentIcon);
+  if (glyph) return `<span class="os-icon" style="--glyph:url(/icons/os/${glyph}.svg)" aria-hidden="true"></span>`;
+  return `<span class="os-icon is-generic" aria-hidden="true">${icon('monitor', size)}</span>`;
 }

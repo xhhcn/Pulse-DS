@@ -1,12 +1,12 @@
 import { sanitizeSvg } from './dom';
-import { applyI18n, getLang, onLangChange, t, toggleLang } from './i18n';
+import { applyI18n, onLangChange, t, toggleLang } from './i18n';
 import { getThemePref, onThemeChange, setThemePref, type ThemePref } from './theme';
 import { navbarConfig } from './api';
 import { installFocusMode } from './focus';
 import { menuButton } from './menu';
 
 const DEFAULT_LOGO =
-  '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" class="default-logo"><path class="pulse-beat" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M6.5 12h2l2-6 3 18 2.5-12h2"/><path stroke="currentColor" stroke-linecap="round" stroke-width="1.8" d="M2.5 12h2M19.5 12h2" opacity="0.5"/></svg>';
+  '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" class="default-logo"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M6.5 12h2l2-6 3 18 2.5-12h2"/><path stroke="currentColor" stroke-linecap="round" stroke-width="1.8" d="M2.5 12h2M19.5 12h2" opacity="0.5"/></svg>';
 
 function applyBrand(): void {
   const cfg = navbarConfig();
@@ -19,8 +19,8 @@ function applyBrand(): void {
   if (/^(https?:)?\/\/[^\s<>"']+$/i.test(raw) || /^\/[^\s<>"']+$/.test(raw) || /^data:image\//i.test(raw)) {
     const img = document.createElement('img');
     img.alt = '';
-    img.width = 22;
-    img.height = 22;
+    img.width = 24;
+    img.height = 24;
     img.style.objectFit = 'contain';
     img.style.display = 'block';
     img.addEventListener('error', () => { logo.innerHTML = DEFAULT_LOGO; });
@@ -29,11 +29,29 @@ function applyBrand(): void {
     return;
   }
   if (raw.startsWith('<svg')) {
-    const clean = sanitizeSvg(raw, 22);
+    const clean = sanitizeSvg(raw, 24);
     logo.innerHTML = clean || DEFAULT_LOGO;
     return;
   }
   logo.innerHTML = DEFAULT_LOGO;
+}
+
+/**
+ * The heartbeat: the mark in the top bar dims and comes back (800 ms) when
+ * fresh readings arrive, as in Pulse — at most every 1.5 s, and not at all in
+ * a hidden tab, for anyone who asks for less motion, or on a custom logo.
+ */
+let lastBeat = 0;
+export function beat(): void {
+  const logo = document.getElementById('brand-logo');
+  if (!logo || !logo.querySelector('.default-logo') || document.hidden) return;
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const now = performance.now();
+  if (now - lastBeat < 1500) return;
+  lastBeat = now;
+  logo.classList.remove('is-beat');
+  void logo.offsetWidth;
+  logo.classList.add('is-beat');
 }
 
 // Tab title: "<page> · <site>" in the current language. Base.astro sets the
@@ -73,9 +91,7 @@ export function initNav(): void {
   onLangChange(refreshButtons);
   onLangChange(applyTitle);
   // Only the tick: translating the page again would reset the texts that
-  // scripts keep up to date (the live indicator read "Reconnecting").
+  // scripts keep up to date.
   onThemeChange(refreshTheme);
-  // Expose for operator custom_js that used the old event names.
-  document.documentElement.setAttribute('data-lang', getLang());
-  onLangChange((l) => document.documentElement.setAttribute('data-lang', l));
+  document.getElementById('brand-logo')?.addEventListener('animationend', (e) => (e.currentTarget as HTMLElement).classList.remove('is-beat'));
 }

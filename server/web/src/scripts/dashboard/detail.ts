@@ -4,11 +4,11 @@
  */
 import { esc, attr, copyText, flashCopied, sepsHtml, sepsText } from '../core/dom';
 import { bytes, capacityPair, dateTime, relativeAgo, speedMiB, uptimeLong } from '../core/format';
-import { icon, hydrateRemoteIcons } from '../core/icons';
+import { icon } from '../core/icons';
 import { applyI18n, getLang, t } from '../core/i18n';
 import { Modal, topModal } from '../core/modal';
 import { fillClass, healthPill, locationHtml, osHtml } from './row';
-import { renderTags, patchLiveTags } from './tags';
+import { renderTags } from './tags';
 import { cpuSummary, diskSummary, memorySummary, nicSummary, renderHardware, renderIssues, syncScrollHints, systemRows, updateScrollHint } from './hardware';
 import { TCPingPanel, latestLatencyHtml, prefetchTCPingHistory, tcpingConfigured } from './tcping';
 import type { Server } from './state';
@@ -424,8 +424,8 @@ export class DetailDialog {
     this.q('meta').innerHTML = [
       status,
       typeText ? `<span>${esc(typeText)}</span>` : '',
-      s.os || s.osIcon ? osHtml(s, true) : '',
-      s.location ? locationHtml(s, true) : '',
+      s.os || s.osIcon ? osHtml(s) : '',
+      s.location ? locationHtml(s) : '',
       // An offline host's last uptime describes nothing running; "updated … ago" below says when it was last seen.
       uptime ? `<span>${esc(t('detail.upFor', { t: uptime }))}</span>` : '',
       s.reported ? updatedHtml(s.updatedAt, zh) : `<span class="t-3">${esc(t('admin.noAgent'))}</span>`,
@@ -437,10 +437,7 @@ export class DetailDialog {
       tags.innerHTML = shown.length ? renderTags(s) : '';
       tags.setAttribute('data-sig', sig);
       tags.hidden = !shown.length;
-    } else {
-      patchLiveTags(tags, s);
     }
-    hydrateRemoteIcons(this.q('head'));
   }
 
   /**
@@ -492,33 +489,33 @@ export class DetailDialog {
   private renderOverview(s: Server): void {
     // A host that never reported has only zero-filled defaults: a dash and an
     // empty track, as in its list row, rather than "0.0%" that looks measured.
-    const metric = (key: string, ic: string, field: string, v: number) => `
+    const metric = (key: string, field: string, v: number) => `
       <div class="metric-card">
-        <div class="mc-head"><span class="inline-flex items-center gap-1.5">${icon(ic, 14)}${esc(t(key))}</span></div>
+        <div class="mc-head">${esc(t(key))}</div>
         <div class="mc-val live-val" data-o="${field}-val">${s.reported ? `${v.toFixed(1)}%` : '—'}</div>
         <div class="bigmeter-track"><div class="meter-fill ${fillClass(v, s.online)}" data-o="${field}-fill" style="width:${s.reported ? v.toFixed(1) : '0'}%"></div></div>
         <div class="mc-sub" data-o="${field}-sub"></div>
       </div>`;
     const sysCard = `
-      <div class="subcard p-4">
-        <div class="section-title">${icon('server', 14)}${esc(t('detail.system'))}</div>
+      <div class="d-card">
+        <div class="section-title">${esc(t('detail.system'))}</div>
         <dl class="kv" data-o="system"></dl>
       </div>`;
     const net = `
-      <div class="subcard p-4">
-        <div class="section-title">${icon('network', 14)}${esc(t('detail.network'))}</div>
+      <div class="d-card">
+        <div class="section-title">${esc(t('detail.network'))}</div>
         <dl class="kv" data-o="netkv"></dl>
       </div>`;
     // An offline host's figures are its last report: shown, but greyed.
     this.q('panel-overview').classList.toggle('is-stale', s.reported && !s.online);
     this.q('panel-overview').innerHTML = `
       <div data-o="issues" class="${s.issues.length ? 'issues-box mb-4' : ''}">${renderIssues(s, this.issuesOpen)}</div>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        ${metric('detail.cpu', 'cpu', 'cpu', s.cpu)}
-        ${metric('detail.memory', 'memory', 'mem', s.memory)}
-        ${metric('detail.disk', 'hard-drive', 'disk', s.disk)}
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        ${metric('detail.cpu', 'cpu', s.cpu)}
+        ${metric('detail.memory', 'mem', s.memory)}
+        ${metric('detail.disk', 'disk', s.disk)}
       </div>
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">${net}${sysCard}</div>`;
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">${net}${sysCard}</div>`;
     this.drawLive(s, true);
   }
 
@@ -570,9 +567,9 @@ export class DetailDialog {
     keepFocus(panel, () => {
       panel.innerHTML =
         status === 'loading'
-          ? `<div class="subcard p-6 flex items-center justify-center gap-2 text-[13px] t-3"><span class="spinner"></span>${esc(t('detail.hwLoading'))}</div>`
+          ? `<div class="d-card p-6 flex items-center justify-center gap-2 text-[13px] t-3"><span class="spinner"></span>${esc(t('detail.hwLoading'))}</div>`
           : status === 'failed'
-            ? `<div class="subcard p-6 text-center text-[13px] t-3">${esc(t('detail.hwFailed'))}</div>`
+            ? `<div class="d-card p-6 text-center text-[13px] t-3">${esc(t('detail.hwFailed'))}</div>`
             : renderHardware(s, this.sensorOpen);
       panel.querySelectorAll<HTMLElement>('.dtable-scroll').forEach((e, i) => {
         if (scrolled[i]) e.scrollLeft = scrolled[i];
@@ -600,8 +597,8 @@ export class DetailDialog {
         <span data-d="health" hidden></span>
         <span data-d="type" hidden></span>
       </div>
-      <div class="meta-line mt-1.5" data-d="meta"></div>
-      <div class="flex flex-wrap gap-1 mt-2.5" data-d="tags" hidden></div>
+      <div class="meta-line mt-1" data-d="meta"></div>
+      <div class="flex flex-wrap gap-1.5 mt-3" data-d="tags" hidden></div>
     </div>
     <div class="flex items-center gap-0.5 shrink-0 -mr-1.5 -mt-0.5">
       <button type="button" class="icon-btn" data-d="prev" data-i18n-title="common.previous">${icon('chevron-left', 17)}</button>
@@ -610,7 +607,7 @@ export class DetailDialog {
       <button type="button" class="icon-btn" data-modal-close data-i18n-title="common.close">${icon('x', 18)}</button>
     </div>
   </div>
-  <div class="px-4 sm:px-5 pt-3 shrink-0">
+  <div class="px-4 sm:px-6 pt-4 shrink-0">
     <div class="tabs" role="tablist" data-d="tabs">
       <button type="button" class="tab" role="tab" data-tab="overview" aria-selected="true">${icon('gauge', 13)}<span data-i18n="detail.tab.overview"></span></button>
       <button type="button" class="tab" role="tab" data-tab="hardware" aria-selected="false">${icon('cpu', 13)}<span data-i18n="detail.tab.hardware"></span><span class="count" hidden></span></button>

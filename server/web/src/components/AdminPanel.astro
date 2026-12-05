@@ -1,54 +1,57 @@
 ---
 import Icon from './Icon.astro';
-
-// Placeholder for the custom-code textarea, assembled without literal
-// tag pairs so the dev-server script scanner does not trip on them.
-const lt = '<';
-const customCodePlaceholder = [
-  lt + 'style>',
-  '#all-systems-title { letter-spacing: 0.02em; }',
-  lt + '/style>',
-  '',
-  lt + 'script>',
-  "console.log('custom code loaded');",
-  lt + '/script>',
-].join('\n');
 ---
 
-<section class="mx-auto max-w-7xl page-x pt-5 sm:pt-7 pb-2">
-  <div class="card">
-    <div class="admin-top">
-      <div class="admin-heading">
-        <h1 class="text-[16px] font-semibold" data-i18n="admin.title">Admin console</h1>
+<div class="page-x page-main">
+  <section class="page-w card dash-card" aria-labelledby="admin-title">
+    <div class="dash-head">
+      <div class="dash-heading">
+        <h1 id="admin-title" class="dash-title" data-i18n="admin.title">Servers</h1>
         <!-- A non-breaking space holds the line until the count arrives, so the list does not move down. -->
-        <p id="admin-subtitle" class="text-[12px] t-3 mt-0.5">&nbsp;</p>
+        <p id="admin-subtitle" class="dash-desc">&nbsp;</p>
       </div>
-      <div class="admin-actions">
-        <button id="add-btn" type="button" class="btn btn-primary"><Icon name="plus" size={15} /><span data-i18n="admin.add">Add server</span></button>
-        <button id="settings-btn" type="button" class="btn"><Icon name="sliders" size={15} /><span data-i18n="admin.settings">Settings</span></button>
-      </div>
-      <div class="admin-tools">
-        <button id="refresh-btn" type="button" class="icon-btn" data-i18n-title="common.refresh"><Icon name="refresh" size={16} /></button>
-        <button id="backup-btn" type="button" class="icon-btn" data-i18n-title="admin.backup"><Icon name="download" size={16} /></button>
-        <button id="password-btn" type="button" class="icon-btn" data-i18n-title="admin.changePassword"><Icon name="lock" size={16} /></button>
-        <button id="logout-btn" type="button" class="icon-btn" data-i18n-title="admin.logout"><Icon name="log-out" size={16} /></button>
+      <div class="list-toolbar admin-toolbar">
+        <button id="refresh-btn" type="button" class="btn btn-lg btn-icon" data-i18n-title="common.refresh" title="Refresh"><Icon name="refresh" size={16} /></button>
+        <!-- The console's menu: the settings dialog at each of its parts; the event log, the hardware inventory and the backup; the password; signing out. -->
+        <div class="relative flex">
+          <button id="settings-btn" type="button" class="btn btn-lg" aria-haspopup="menu" aria-expanded="false"><Icon name="settings" size={16} /><span data-i18n="admin.settings">Settings</span><span class="btn-caret"><Icon name="chevron-down" size={16} /></span></button>
+          <div id="admin-menu" class="menu" role="menu" aria-labelledby="settings-btn" hidden>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="general"><Icon name="sliders" size={16} /><span data-i18n="admin.menu.general">General settings</span></button>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="display"><Icon name="palette" size={16} /><span data-i18n="admin.menu.display">Display settings</span></button>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="privacy"><Icon name="shield" size={16} /><span data-i18n="admin.menu.privacy">Privacy settings</span></button>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="tcping"><Icon name="radio" size={16} /><span data-i18n="admin.menu.tcping">TCPing settings</span></button>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="alerts"><Icon name="bell" size={16} /><span data-i18n="admin.menu.alerts">Alert settings</span></button>
+            <div class="menu-sep" role="separator"></div>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="events"><Icon name="history" size={16} /><span data-i18n="admin.menu.events">Event log</span></button>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="inventory"><Icon name="sheet" size={16} /><span data-i18n="admin.menu.inventory">Export hardware inventory</span></button>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="backup"><Icon name="download" size={16} /><span data-i18n="admin.backup">Download backup</span></button>
+            <div class="menu-sep" role="separator"></div>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="password"><Icon name="lock" size={16} /><span data-i18n="admin.changePassword">Change password</span></button>
+            <div class="menu-sep" role="separator"></div>
+            <button type="button" class="menu-item has-icon" role="menuitem" data-menu="logout"><Icon name="log-out" size={16} /><span data-i18n="admin.logout">Log out</span></button>
+          </div>
+        </div>
+        <button id="add-btn" type="button" class="btn btn-lg"><Icon name="plus" size={16} /><span data-i18n="admin.add">Add server</span></button>
       </div>
     </div>
-    <div id="admin-table" class="admin-table is-empty">
+    <!-- What a row's handle does from the keyboard, and where a moved row went. -->
+    <p id="reorder-help" class="sr-only" data-i18n="admin.reorder.help">Drag the row, or press the up or down arrow key here, to move it.</p>
+    <p id="reorder-status" class="sr-only" role="status"></p>
+    <div id="admin-table" class="srv-frame admin-table is-empty">
       <div class="admin-head" aria-hidden="true">
         <div class="h-grip"></div>
-        <div class="h-main" data-i18n="admin.col.server">Server</div>
-        <div class="h-sys" data-i18n="admin.col.system">System</div>
-        <div class="h-net" data-i18n="admin.col.address">Address</div>
-        <div class="h-traffic" data-i18n="admin.col.traffic">Total traffic</div>
+        <div class="h-main"><span data-i18n="admin.col.server">Server</span></div>
+        <div class="h-sys"><span data-i18n="admin.col.system">System</span></div>
+        <div class="h-net"><span data-i18n="admin.col.address">Address</span></div>
+        <div class="h-traffic"><span data-i18n="admin.col.traffic">Total traffic</span></div>
         <div class="h-actions"></div>
       </div>
       <div id="admin-list" role="list">
         <div class="py-12 text-center text-[13px] t-3" data-i18n="admin.loading">Loading…</div>
       </div>
     </div>
-  </div>
-</section>
+  </section>
+</div>
 
 <!-- Install the agent: both commands in full, copied with one click. -->
 <div id="install-modal" class="modal-root" hidden>
@@ -128,8 +131,8 @@ const customCodePlaceholder = [
         </div>
         <div>
           <label class="field-label" for="edit-tags" data-i18n="admin.form.tags">Tags</label>
-          <input id="edit-tags" name="tags" class="input" autocomplete="off" placeholder="Python, traffic:in, speed:out, spr:VIP, spb:pro" />
-          <p class="field-hint" data-i18n="admin.form.tagsHint"></p>
+          <input id="edit-tags" name="tags" class="input" autocomplete="off" aria-describedby="edit-tags-hint" data-i18n-placeholder="admin.form.tagsPlaceholder" />
+          <p id="edit-tags-hint" class="field-hint" data-i18n="admin.form.tagsHint"></p>
         </div>
         <div>
           <div class="setting-row">
@@ -139,6 +142,10 @@ const customCodePlaceholder = [
           <div class="setting-row">
             <div><div id="edit-tcping-label" class="setting-title" data-i18n="admin.form.showTcping">Show TCPing</div><div id="edit-tcping-desc" class="setting-desc" data-i18n="admin.form.showTcpingDesc"></div></div>
             <label class="switch"><input type="checkbox" name="show_tcping" aria-labelledby="edit-tcping-label" aria-describedby="edit-tcping-desc" checked /><span></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div id="edit-alerts-label" class="setting-title" data-i18n="admin.form.sendAlerts">Send alerts</div><div id="edit-alerts-desc" class="setting-desc" data-i18n="admin.form.sendAlertsDesc"></div></div>
+            <label class="switch"><input type="checkbox" name="send_alerts" aria-labelledby="edit-alerts-label" aria-describedby="edit-alerts-desc" checked /><span></span></label>
           </div>
         </div>
         <p class="field-hint flex items-start gap-2"><Icon name="info" size={13} class="shrink-0 mt-0.5" /><span data-i18n="admin.form.note"></span></p>
@@ -179,12 +186,13 @@ const customCodePlaceholder = [
       <div id="settings-title" class="modal-title" data-i18n="settings.title">Settings</div>
       <button type="button" class="icon-btn -mr-1.5 -mt-1" data-modal-close data-i18n-title="common.close"><Icon name="x" size={18} /></button>
     </div>
-    <div class="px-4 sm:px-5 pt-3 shrink-0">
+    <div class="px-4 sm:px-6 pt-4 shrink-0">
       <div class="tabs" role="tablist" id="settings-tabs">
         <button type="button" class="tab" role="tab" data-stab="general" aria-selected="true"><Icon name="sliders" size={13} /><span data-i18n="settings.tab.general">General</span></button>
         <button type="button" class="tab" role="tab" data-stab="display" aria-selected="false"><Icon name="palette" size={13} /><span data-i18n="settings.tab.display">Display</span></button>
         <button type="button" class="tab" role="tab" data-stab="privacy" aria-selected="false"><Icon name="shield" size={13} /><span data-i18n="settings.tab.privacy">Privacy</span></button>
         <button type="button" class="tab" role="tab" data-stab="tcping" aria-selected="false"><Icon name="radio" size={13} /><span data-i18n="settings.tab.tcping">TCPing</span></button>
+        <button type="button" class="tab" role="tab" data-stab="alerts" aria-selected="false"><Icon name="bell" size={13} /><span data-i18n="settings.tab.alerts">Alerts</span></button>
       </div>
     </div>
     <div class="modal-body">
@@ -204,8 +212,8 @@ const customCodePlaceholder = [
           <label class="field-label" for="s-secret" data-i18n="settings.sharedSecret">Shared secret</label>
           <div class="flex gap-2">
             <input id="s-secret" class="input mono flex-1" readonly />
-            <button type="button" id="s-secret-copy" class="btn" data-i18n-title="common.copy"><span class="i-copy"><Icon name="copy" size={14} /></span><span class="i-check text-[var(--ok)]" hidden><Icon name="check" size={14} /></span></button>
-            <button type="button" id="s-secret-regen" class="btn btn-warn"><Icon name="key" size={14} /><span data-i18n="settings.regenerate">Regenerate</span></button>
+            <button type="button" id="s-secret-copy" class="btn btn-lg btn-icon" data-i18n-title="common.copy"><span class="i-copy"><Icon name="copy" size={16} /></span><span class="i-check text-[var(--ok)]" hidden><Icon name="check" size={16} /></span></button>
+            <button type="button" id="s-secret-regen" class="btn btn-lg btn-warn"><Icon name="key" size={16} /><span data-i18n="settings.regenerate">Regenerate</span></button>
           </div>
           <p class="field-hint" data-i18n="settings.sharedSecretHint"></p>
           <p id="s-secret-note" class="field-hint text-[var(--warn)]" hidden></p>
@@ -226,16 +234,6 @@ const customCodePlaceholder = [
             <div><div id="s-show-traffic-label" class="setting-title" data-i18n="settings.showTraffic"></div><div id="s-show-traffic-desc" class="setting-desc" data-i18n="settings.showTrafficDesc"></div></div>
             <label class="switch"><input type="checkbox" id="s-show-traffic" aria-labelledby="s-show-traffic-label" aria-describedby="s-show-traffic-desc" /><span></span></label>
           </div>
-          <div class="setting-row">
-            <div><div id="s-glass-label" class="setting-title" data-i18n="settings.glass"></div><div id="s-glass-desc" class="setting-desc" data-i18n="settings.glassDesc"></div></div>
-            <label class="switch"><input type="checkbox" id="s-glass" aria-labelledby="s-glass-label" aria-describedby="s-glass-desc" /><span></span></label>
-          </div>
-        </div>
-        <div>
-          <label class="field-label" for="s-code" data-i18n="settings.customCode">Custom CSS &amp; JavaScript</label>
-          <textarea id="s-code" class="textarea" rows="9" placeholder={customCodePlaceholder}></textarea>
-          <p class="field-hint" data-i18n="settings.customCodeHint"></p>
-          <p class="field-hint text-[var(--warn)] flex items-start gap-1.5"><Icon name="alert-triangle" size={12} class="shrink-0 mt-0.5" /><span data-i18n="settings.customCodeWarn"></span></p>
         </div>
       </div>
       <!-- Privacy -->
@@ -255,7 +253,7 @@ const customCodePlaceholder = [
               <label class="field-label" for="s-share-link" data-i18n="privacy.current">Current link</label>
               <div class="flex gap-2">
                 <input id="s-share-link" class="input mono flex-1 text-[12px]" readonly />
-                <button type="button" id="s-share-copy" class="btn"><span class="i-copy"><Icon name="copy" size={14} /></span><span class="i-check text-[var(--ok)]" hidden><Icon name="check" size={14} /></span><span data-i18n="common.copy">Copy</span></button>
+                <button type="button" id="s-share-copy" class="btn btn-lg"><span class="i-copy"><Icon name="copy" size={16} /></span><span class="i-check text-[var(--ok)]" hidden><Icon name="check" size={16} /></span><span data-i18n="common.copy">Copy</span></button>
               </div>
               <p id="s-share-expires" class="field-hint"></p>
             </div>
@@ -265,9 +263,9 @@ const customCodePlaceholder = [
                   <label class="field-label" for="s-share-hours" data-i18n="privacy.hours">Valid for (1–720 hours)</label>
                   <input id="s-share-hours" type="number" min="1" max="720" value="24" class="input" />
                 </div>
-                <button type="button" id="s-share-generate" class="btn btn-primary"><Icon name="key" size={14} /><span data-i18n="privacy.generate">Generate link</span></button>
+                <button type="button" id="s-share-generate" class="btn btn-lg btn-primary"><Icon name="key" size={16} /><span data-i18n="privacy.generate">Generate link</span></button>
               </fieldset>
-              <button type="button" id="s-share-revoke" class="btn" hidden><span data-i18n="privacy.revoke">Revoke link</span></button>
+              <button type="button" id="s-share-revoke" class="btn btn-lg" hidden><span data-i18n="privacy.revoke">Revoke link</span></button>
             </div>
           </div>
         </div>
@@ -289,11 +287,85 @@ const customCodePlaceholder = [
           <p class="field-hint" data-i18n="tcping.targetsHint"></p>
         </div>
       </div>
+      <!-- Alerts: what is announced, after how long, in which language, and where it goes. -->
+      <div data-spanel="alerts" class="flex flex-col gap-4" hidden>
+        <div>
+          <div class="setting-row">
+            <div><div id="s-al-offline-label" class="setting-title" data-i18n="alerts.offline"></div><div id="s-al-offline-desc" class="setting-desc" data-i18n="alerts.offlineDesc"></div></div>
+            <label class="switch"><input type="checkbox" id="s-al-offline" aria-labelledby="s-al-offline-label" aria-describedby="s-al-offline-desc" /><span></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div id="s-al-reboot-label" class="setting-title" data-i18n="alerts.reboot"></div><div id="s-al-reboot-desc" class="setting-desc" data-i18n="alerts.rebootDesc"></div></div>
+            <label class="switch"><input type="checkbox" id="s-al-reboot" aria-labelledby="s-al-reboot-label" aria-describedby="s-al-reboot-desc" /><span></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div id="s-al-hw-label" class="setting-title" data-i18n="alerts.hardware"></div><div id="s-al-hw-desc" class="setting-desc" data-i18n="alerts.hardwareDesc"></div></div>
+            <label class="switch"><input type="checkbox" id="s-al-hw" aria-labelledby="s-al-hw-label" aria-describedby="s-al-hw-desc" /><span></span></label>
+          </div>
+        </div>
+        <div class="al-pair">
+          <div>
+            <label class="field-label" for="s-al-after" data-i18n="alerts.after">Offline after</label>
+            <div class="flex items-center gap-2">
+              <input id="s-al-after" type="number" min="30" max="3600" step="1" inputmode="numeric" class="input w-32" aria-describedby="s-al-after-hint" />
+              <span class="text-[12px] t-3" data-i18n="common.seconds">seconds</span>
+            </div>
+            <p id="s-al-after-hint" class="field-hint" data-i18n="alerts.afterHint"></p>
+          </div>
+          <div>
+            <label class="field-label" for="s-al-lang" data-i18n="alerts.language">Message language</label>
+            <div class="select-wrap">
+              <select id="s-al-lang" class="select" aria-describedby="s-al-zone">
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+              </select>
+              <span class="select-caret"><Icon name="chevron-down" size={14} /></span>
+            </div>
+            <p id="s-al-zone" class="field-hint"></p>
+          </div>
+        </div>
+        <div>
+          <div class="field-label" data-i18n="alerts.channels">Channels</div>
+          <p id="s-al-empty" class="field-hint !mt-0" data-i18n="alerts.none"></p>
+          <div id="s-al-channels" class="flex flex-col gap-3"></div>
+          <button type="button" id="s-al-add" class="btn btn-sm mt-2"><Icon name="plus" size={13} /><span data-i18n="alerts.addChannel">Add channel</span></button>
+          <p class="field-hint" data-i18n="alerts.channelsHint"></p>
+        </div>
+      </div>
       <p id="settings-error" class="field-error mt-3" hidden></p>
     </div>
     <div class="modal-foot">
       <button type="button" class="btn" data-modal-close data-i18n="common.cancel">Cancel</button>
       <button type="button" id="settings-save" class="btn btn-primary" data-i18n="common.save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Event log: what the alert engine saw, newest first, and what became of each notification. -->
+<div id="events-modal" class="modal-root" hidden>
+  <div class="modal-backdrop"></div>
+  <div class="modal-panel is-xl" role="dialog" aria-modal="true" aria-labelledby="events-title" aria-describedby="events-sub">
+    <div class="modal-head">
+      <div class="min-w-0"><div id="events-title" class="modal-title" data-i18n="events.title">Event log</div><div id="events-sub" class="modal-sub" data-i18n="events.sub"></div></div>
+      <button type="button" class="icon-btn -mr-1.5 -mt-1" data-modal-close data-i18n-title="common.close"><Icon name="x" size={18} /></button>
+    </div>
+    <div class="modal-body">
+      <div id="events-frame" class="ev-frame is-empty">
+        <div class="ev-head" aria-hidden="true">
+          <div data-i18n="events.col.time">Time</div>
+          <div data-i18n="events.col.server">Server</div>
+          <div data-i18n="events.col.event">Event</div>
+          <div data-i18n="events.col.detail">Detail</div>
+          <div data-i18n="events.col.delivery">Notification</div>
+        </div>
+        <ol id="events-list" class="ev-list" aria-labelledby="events-title"></ol>
+      </div>
+      <div id="events-more-wrap" class="flex justify-center pt-4" hidden>
+        <button type="button" id="events-more" class="btn"><span data-i18n="events.more">Load earlier events</span></button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-modal-close data-i18n="common.done">Done</button>
     </div>
   </div>
 </div>

@@ -4,7 +4,12 @@ import { getLang } from '../core/i18n';
 
 export type HealthKey = 'ok' | 'warn' | 'critical' | 'unknown' | '';
 export type FilterKey = 'all' | 'online' | 'offline' | 'attention';
-export type SortField = 'default' | 'name' | 'uptime' | 'os' | 'cpu' | 'memory' | 'disk' | 'health';
+export type SortField = 'default' | 'name' | 'location' | 'health' | 'cpu' | 'memory' | 'disk' | 'net' | 'uptime' | 'os';
+export const SORT_FIELDS: readonly SortField[] = ['default', 'name', 'location', 'health', 'cpu', 'memory', 'disk', 'net', 'uptime', 'os'];
+/** Figures sort largest first when picked, names A to Z. */
+export function firstDir(f: SortField): 'asc' | 'desc' {
+  return f === 'cpu' || f === 'memory' || f === 'disk' || f === 'net' || f === 'uptime' ? 'desc' : 'asc';
+}
 
 export interface Server {
   id: string;
@@ -160,10 +165,11 @@ export function matchesQuery(s: Server, q: string): boolean {
 
 export function matchesFilter(s: Server, f: FilterKey): boolean {
   switch (f) {
+    // A host still waiting for its agent is neither (the summary counts it apart).
     case 'online':
-      return s.online;
+      return s.reported && s.online;
     case 'offline':
-      return !s.online;
+      return s.reported && !s.online;
     case 'attention':
       return s.health === 'warn' || s.health === 'critical';
     default:
@@ -185,8 +191,12 @@ export function sortServers(list: Server[], field: SortField, dir: 'asc' | 'desc
     switch (field) {
       case 'name':
         return cmpStr(a.name.toLowerCase(), b.name.toLowerCase());
+      case 'location':
+        return cmpStr(a.location.toLowerCase(), b.location.toLowerCase());
       case 'os':
         return cmpStr(a.os.toLowerCase(), b.os.toLowerCase());
+      case 'net':
+        return cmpNum(a.netIn + a.netOut, b.netIn + b.netOut);
       case 'uptime':
         return cmpNum(a.uptimeH, b.uptimeH);
       case 'cpu':

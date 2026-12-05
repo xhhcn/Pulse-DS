@@ -1,7 +1,7 @@
 /** Hardware tab + issue list + system summary for the detail dialog. */
 import { esc, attr, sepsHtml, sepsText } from '../core/dom';
 import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, hours, int, linkSpeed, num, speedMB, temp, timeHMS } from '../core/format';
-import { icon } from '../core/icons';
+import { icon, locationTitle } from '../core/icons';
 import { getLang, t, tn } from '../core/i18n';
 import { fillClass } from './row';
 import type { Server } from './state';
@@ -11,7 +11,7 @@ function pill(kind: 'ok' | 'warn' | 'crit' | 'unknown' | 'info', text: string): 
 }
 
 function section(key: string, iconName: string, count: number, body: string): string {
-  return `<section class="mb-5 last:mb-0"><h3 class="section-title">${icon(iconName, 14)}<span>${esc(t(key))}</span>${count ? `<span class="n">${count}</span>` : ''}</h3>${body}</section>`;
+  return `<section class="mb-6 last:mb-0"><h3 class="section-title">${icon(iconName, 14)}<span>${esc(t(key))}</span>${count ? `<span class="n">${count}</span>` : ''}</h3>${body}</section>`;
 }
 
 function table(head: string[], rows: string[][], widths: string[] = []): string {
@@ -191,7 +191,8 @@ export function systemRows(s: Server): Array<[string, string]> {
   const hw = s.hardware;
   const rows: Array<[string, string]> = [];
   if (s.os) rows.push([t('detail.os'), esc(s.os)]);
-  if (s.location) rows.push([t('detail.location'), esc(s.location)]);
+  // The country's name with its code ("德国 (DE)"): the list shows only the flag.
+  if (s.location) rows.push([t('detail.location'), esc(locationTitle(s.location, getLang() === 'zh' ? 'zh-CN' : 'en'))]);
   if (hw?.system) {
     const sy = hw.system;
     const machine = [sy.vendor, sy.product].filter(Boolean).join(' ');
@@ -349,7 +350,7 @@ function renderSensors(hw: any, open: Set<string>): string {
 export function renderHardware(s: Server, open: Set<string> = new Set()): string {
   const hw = s.hardware;
   if (!hw) {
-    return `<div class="subcard p-6 text-center text-[13px] t-3">${esc(t('detail.noHardware'))}</div>`;
+    return `<div class="d-card p-6 text-center text-[13px] t-3">${esc(t('detail.noHardware'))}</div>`;
   }
   const zh = getLang() === 'zh';
   const out: string[] = [];
@@ -608,6 +609,6 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     if (rows.length) out.push(section('hw.system', 'info', 0, kv(rows)));
   }
 
-  if (!out.length) out.push(`<div class="subcard p-6 text-center text-[13px] t-3">${esc(t('detail.noHardware'))}</div>`);
+  if (!out.length) out.push(`<div class="d-card p-6 text-center text-[13px] t-3">${esc(t('detail.noHardware'))}</div>`);
   return out.join('');
 }

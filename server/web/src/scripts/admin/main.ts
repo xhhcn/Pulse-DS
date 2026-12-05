@@ -1,15 +1,18 @@
 /**
  * Admin console controller: auth gate, server list (SSE + drag reorder),
- * add / edit / delete, settings dialog (general, display, privacy, tcping),
- * password change, backup download.
+ * add / edit / delete, settings dialog (general, display, privacy, tcping,
+ * alerts), event log, hardware inventory and backup downloads, password
+ * change.
  */
 import { applyI18n, getLang, t, tn } from '../core/i18n';
 import { attr, copyText, esc, flashCopied, glueUnits, sepsHtml } from '../core/dom';
 import { HttpError, SSEClient, adminToken, apiBase, authed, clearAdminToken, errorText, getJSON, redirectToLogin, sendJSON } from '../core/api';
-import { hydrateRemoteIcons, icon } from '../core/icons';
+import { icon } from '../core/icons';
 import { bytes, cleanCpuModel, cpuTopology, dateTime } from '../core/format';
+import { menuButton } from '../core/menu';
 import { Modal } from '../core/modal';
 import { toast } from '../core/toast';
+import { fillAlerts, openEvents, relabelAlerts, relabelEvents, saveAlerts, setupAlerts, setupEvents } from './alerts';
 
 interface Row {
   el: HTMLElement;
@@ -23,6 +26,9 @@ let systems: any[] = [];
 let rendered = false;
 let orderSaving = false;
 let heldSnapshot: any[] | null = null;
+// Rows moved from the keyboard wait this long for the next move before the
+// order is saved, so a run of presses is one save.
+let reorderTimer = 0;
 let sse: SSEClient | null = null;
 // Settles with the first list (or the first failure to get one).
 let firstListDone: () => void = () => {};
@@ -119,10 +125,38 @@ function windowsCommand(s: any, mask = false): string {
   return cmd;
 }
 
+/** Whether a host has ever reported: a host added here and never reached by its agent has no system, address or processor. */
+function hasAgentOf(s: any): boolean {
+  return !!(s.os || s.ipv4 || s.ipv6 || s.cpu_model || (s.time && !/^0+\s*[a-z]*$/i.test(String(s.time)))); // '0h' is what a host that never reported carries
+}
+
+function versionParts(v: unknown): number[] {
+  return String(v || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+}
+
+function compareVersions(a: unknown, b: unknown): number {
+  const x = versionParts(a);
+  const y = versionParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+// The newest agent any reporting host runs: a host behind it is flagged in
+// its row (its updater is stuck), as agents update themselves.
+let newestAgent = '';
+
+function agentBehind(s: any): boolean {
+  return !!newestAgent && hasAgentOf(s) && !!s.agent_version && compareVersions(s.agent_version, newestAgent) < 0;
+}
+
 function sigOf(s: any): string {
   return JSON.stringify([
     s.id, s.name, s.virtualization_type, s.os, s.ipv4, s.ipv6, s.total_net_in_bytes, s.total_net_out_bytes, s.cpu_model,
-    Array.isArray(s.tags) ? s.tags : [], s.hide_on_home === true, s.hide_tcping === true, s.secret, s.alert === true, s.health, s.agent_version,
+    Array.isArray(s.tags) ? s.tags : [], s.hide_on_home === true, s.hide_tcping === true, s.mute_alerts === true, s.secret, s.alert === true, s.health, s.agent_version,
+    agentBehind(s) ? newestAgent : '',
   ]);
 }
 
@@ -148,7 +182,7 @@ function trafficRow(dir: 'in' | 'out', hasAgent: boolean, value: number): string
  * line moves under the name, on a phone the row becomes a card.
  */
 function renderRowHtml(s: any): string {
-  const hasAgent = !!(s.os || s.ipv4 || s.ipv6 || s.cpu_model || (s.time && !/^0+\s*[a-z]*$/i.test(String(s.time)))); // '0h' is what a host that never reported carries
+  const hasAgent = hasAgentOf(s);
   const online = s.alert !== true && hasAgent;
   // The short form the dashboard's totals use: a list row has less room than the dialog.
   const type = s.virtualization_type === 'DS' ? t('admin.type.DS') : s.virtualization_type === 'VPS' ? t('detail.type.VPS') : s.virtualization_type;
@@ -158,6 +192,8 @@ function renderRowHtml(s: any): string {
     type ? esc(type) : '',
     s.hide_on_home === true ? esc(t('admin.hiddenHome')) : '',
     s.hide_tcping === true ? esc(t('admin.tcpingOff')) : '',
+    s.mute_alerts === true ? esc(t('admin.alertsMuted')) : '',
+    agentBehind(s) ? `<span class="text-[var(--warn)]" title="${attr(t('admin.agentBehindTitle', { v: newestAgent }))}">${esc(t('admin.agentBehind', { v: s.agent_version }))}</span>` : '',
     hasAgent ? '' : `<span class="text-[var(--warn)]">${esc(t('admin.noAgent'))}</span>`,
   ]);
   const topo = cpuTopology(s.cpu_model || '');
@@ -175,9 +211,12 @@ function renderRowHtml(s: any): string {
   const install = t('admin.install');
   const del = t('common.delete');
   const drag = t('admin.dragHint');
+  // The pointer drags the whole row; the handle is also how the keyboard
+  // moves it (↑/↓, see wireList). A div, not a button: Firefox starts no
+  // drag from a button.
   return `
 <div class="admin-row" role="listitem" draggable="true" data-id="${attr(s.id)}">
-  <div class="a-grip drag-handle" title="${attr(drag)}">${icon('grip', 16)}</div>
+  <div class="a-grip drag-handle" role="button" tabindex="0" title="${attr(drag)}" aria-label="${attr(t('admin.reorder.label', { name: s.name || '' }))}" aria-describedby="reorder-help">${icon('grip', 16)}</div>
   <div class="a-main">
     <div class="a-title"><span class="dot ${online ? 'dot-online' : 'dot-offline'}"></span><span class="a-name">${esc(s.name || '')}</span></div>
     <div class="a-meta">${meta}</div>
@@ -186,9 +225,9 @@ function renderRowHtml(s: any): string {
   <div class="a-net">${ipRow('IPv4', s.ipv4 || '')}${ipRow('IPv6', s.ipv6 || '')}</div>
   <div class="a-traffic tnum">${trafficRow('in', hasAgent, s.total_net_in_bytes)}${trafficRow('out', hasAgent, s.total_net_out_bytes)}</div>
   <div class="a-actions">
-    <button type="button" class="icon-btn" data-act="install" title="${attr(install)}" aria-label="${attr(install)}">${icon('terminal', 15)}</button>
-    <button type="button" class="icon-btn" data-act="edit" title="${attr(edit)}" aria-label="${attr(edit)}">${icon('pencil', 15)}</button>
-    <button type="button" class="icon-btn danger" data-act="delete" title="${attr(del)}" aria-label="${attr(del)}">${icon('trash', 15)}</button>
+    <button type="button" class="icon-btn" data-act="install" title="${attr(install)}" aria-label="${attr(install)}">${icon('terminal', 16)}</button>
+    <button type="button" class="icon-btn" data-act="edit" title="${attr(edit)}" aria-label="${attr(edit)}">${icon('pencil', 16)}</button>
+    <button type="button" class="icon-btn danger" data-act="delete" title="${attr(del)}" aria-label="${attr(del)}">${icon('trash', 16)}</button>
   </div>
   ${tags}
 </div>`;
@@ -206,10 +245,11 @@ function paint(): void {
   document.getElementById('admin-table')?.classList.toggle('is-empty', !systems.length);
   if (!systems.length) {
     rows.clear();
-    list.innerHTML = `<div class="py-16 text-center"><div class="inline-flex w-11 h-11 items-center justify-center rounded-xl subcard mb-3 t-3">${icon('server', 20)}</div><div class="text-[14px] font-semibold">${esc(t('admin.empty.title'))}</div><div class="text-[12px] t-3 mt-1">${esc(t('admin.empty.desc'))}</div></div>`;
+    list.innerHTML = `<div class="empty-state"><span class="empty-icon">${icon('server', 20)}</span><div class="empty-title">${esc(t('admin.empty.title'))}</div><div class="empty-desc">${esc(t('admin.empty.desc'))}</div></div>`;
     return;
   }
   if (rows.size === 0) list.innerHTML = '';
+  newestAgent = systems.reduce((best: string, s: any) => (hasAgentOf(s) && s.agent_version && compareVersions(s.agent_version, best) > 0 ? String(s.agent_version) : best), '');
   const keep = new Set<string>();
   systems.forEach((s) => {
     const id = String(s.id);
@@ -224,7 +264,13 @@ function paint(): void {
     tpl.innerHTML = renderRowHtml(s);
     const el = tpl.content.firstElementChild as HTMLElement;
     wireDrag(el);
-    if (entry) entry.el.replaceWith(el);
+    if (entry) {
+      // A row is re-created whenever its traffic counters move: the control
+      // that had focus in it gets it back in the new row.
+      const key = entry.el.contains(document.activeElement) ? focusKey(document.activeElement as HTMLElement) : '';
+      entry.el.replaceWith(el);
+      if (key) el.querySelector<HTMLElement>(key)?.focus({ preventScroll: true });
+    }
     rows.set(id, { el, sig, raw: s });
   });
   rows.forEach((entry, id) => {
@@ -238,11 +284,23 @@ function paint(): void {
   let same = current.length === desired.length;
   if (same) for (let i = 0; i < desired.length; i++) if (current[i] !== desired[i]) { same = false; break; }
   if (!same) {
+    const active = document.activeElement as HTMLElement | null;
     const frag = document.createDocumentFragment();
     desired.forEach((el) => frag.appendChild(el));
     list.replaceChildren(frag);
+    // Moving a row takes focus out of it.
+    if (active && list.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
   }
-  hydrateRemoteIcons(list);
+}
+
+/** How to find a row's focused control again in a new copy of the row. */
+function focusKey(el: HTMLElement): string {
+  if (el.classList.contains('a-grip')) return '.a-grip';
+  const act = el.getAttribute('data-act');
+  if (act) return `[data-act="${act}"]`;
+  const copy = el.getAttribute('data-copy');
+  if (copy) return `[data-copy="${CSS.escape(copy)}"]`;
+  return '';
 }
 
 function ingest(data: any[]): void {
@@ -252,7 +310,7 @@ function ingest(data: any[]): void {
   // replaced every few seconds. Doing that mid-drag swaps the very elements
   // the drag is holding on to, so hold the snapshot until the pointer is up
   // (dragend applies it) exactly as a pending order save does.
-  if (orderSaving || dragging) {
+  if (orderSaving || dragging || reorderTimer) {
     heldSnapshot = data;
     return;
   }
@@ -270,7 +328,7 @@ async function loadOnce(): Promise<void> {
       return;
     }
     if (!rendered) {
-      list.innerHTML = `<div class="py-12 text-center text-[13px] text-[var(--crit)]">${esc(t('admin.loadFailed'))}<div class="t-3 text-[12px] mt-1">${esc(errorText(err))}</div></div>`;
+      list.innerHTML = `<div class="empty-state"><span class="empty-icon is-crit">${icon('alert-circle', 20)}</span><div class="empty-title">${esc(t('admin.loadFailed'))}</div><div class="empty-desc">${esc(errorText(err))}</div></div>`;
       firstListDone();
     }
   }
@@ -299,7 +357,7 @@ function endDrag(): void {
   clearDropMarks();
   // A reorder that is still saving keeps its own hold; saveOrder reloads when
   // it finishes.
-  if (!orderSaving && heldSnapshot) {
+  if (!orderSaving && !reorderTimer && heldSnapshot) {
     systems = heldSnapshot;
     heldSnapshot = null;
     paint();
@@ -388,7 +446,38 @@ function rowRaw(target: HTMLElement): any | null {
   return rows.get(row.dataset.id)?.raw || null;
 }
 
+/**
+ * ↑/↓ on a row's handle move the row one place (Home/End to either end), the
+ * handle keeping focus; the order is saved once the presses stop.
+ */
+function moveFromKeyboard(grip: HTMLElement, key: string): void {
+  const row = grip.closest<HTMLElement>('.admin-row');
+  if (!row || row.parentNode !== list || orderSaving || dragging) return;
+  const all = Array.from(list.children) as HTMLElement[];
+  const from = all.indexOf(row);
+  const to = key === 'ArrowUp' ? from - 1 : key === 'ArrowDown' ? from + 1 : key === 'Home' ? 0 : all.length - 1;
+  if (to < 0 || to >= all.length || to === from) return;
+  list.insertBefore(row, to < from ? all[to] : all[to].nextSibling);
+  grip.focus({ preventScroll: true });
+  grip.scrollIntoView({ block: 'nearest' });
+  const status = document.getElementById('reorder-status');
+  if (status) status.textContent = t('admin.reorder.moved', { name: rows.get(row.dataset.id || '')?.raw?.name || '', i: to + 1, n: all.length });
+  window.clearTimeout(reorderTimer);
+  reorderTimer = window.setTimeout(() => {
+    reorderTimer = 0;
+    const order = Array.from(list.children).map((c) => (c as HTMLElement).dataset.id || '').filter(Boolean);
+    saveOrder(order);
+  }, 700);
+}
+
 function wireList(): void {
+  list.addEventListener('keydown', (e) => {
+    const grip = (e.target as HTMLElement).closest<HTMLElement>('.a-grip');
+    if (!grip || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Home' && e.key !== 'End') return;
+    e.preventDefault();
+    moveFromKeyboard(grip, e.key);
+  });
   list.addEventListener('click', async (e) => {
     const target = e.target as HTMLElement;
     const copyBtn = target.closest<HTMLElement>('[data-copy]');
@@ -594,6 +683,7 @@ function openEdit(s: any): void {
   (form.elements.namedItem('tags') as HTMLInputElement).value = Array.isArray(s.tags) ? s.tags.join(', ') : '';
   (form.elements.namedItem('show_on_home') as HTMLInputElement).checked = s.hide_on_home !== true;
   (form.elements.namedItem('show_tcping') as HTMLInputElement).checked = s.hide_tcping !== true;
+  (form.elements.namedItem('send_alerts') as HTMLInputElement).checked = s.mute_alerts !== true;
   const idLabel = document.getElementById('edit-id-label');
   if (idLabel) idLabel.textContent = `ID ${s.id}`;
   showError('edit-error', '');
@@ -632,6 +722,7 @@ function setupEdit(): void {
         tags,
         hide_on_home: !(form.elements.namedItem('show_on_home') as HTMLInputElement).checked,
         hide_tcping: !(form.elements.namedItem('show_tcping') as HTMLInputElement).checked,
+        mute_alerts: !(form.elements.namedItem('send_alerts') as HTMLInputElement).checked,
       });
       modals.edit.close();
       toast(t('admin.updated'), 'ok');
@@ -679,7 +770,7 @@ function setupDelete(): void {
 /* ------------------------------------------------------------------ */
 /* Settings                                                             */
 /* ------------------------------------------------------------------ */
-type STab = 'general' | 'display' | 'privacy' | 'tcping';
+type STab = 'general' | 'display' | 'privacy' | 'tcping' | 'alerts';
 let stab: STab = 'general';
 let navbarCfg: any = {};
 let privacyCfg: any = {};
@@ -697,6 +788,7 @@ function showSTab(tab: STab): void {
   document.querySelectorAll<HTMLElement>('[data-spanel]').forEach((p) => (p.hidden = p.dataset.spanel !== tab));
   showError('settings-error', '');
   document.querySelectorAll('#settings-modal [aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+  document.querySelectorAll('#settings-modal .field-hint.is-error').forEach((el) => el.classList.remove('is-error'));
 }
 
 function randomToken(len: number, chars: string): string {
@@ -761,93 +853,80 @@ function renderShareState(cfg: any): void {
   }
 }
 
-type SettingsData = [any, any, any];
+type SettingsData = [any, any, any, any];
 // The settings as last fetched: fetched once when the page loads, so the
 // dialog opens with its values in place instead of filling in a moment later.
 let settingsCache: SettingsData | null = null;
 // Whether the admin has changed anything since the dialog opened; a fresh
 // copy arriving after that must not overwrite what they typed.
 let settingsEdited = false;
+// Which parts (site, privacy, TCPing, alerts) the form holds as the server
+// has them. A part never read cannot be saved: its form shows defaults, and
+// saving those would wipe what is stored (alert channels and their
+// credentials above all).
+let settingsLoaded = [false, false, false, false];
+const SETTINGS_URLS = ['/api/navbar/config', '/api/privacy/config', '/api/tcping/config', '/api/admin/alerts'];
 
 async function fetchSettings(): Promise<SettingsData> {
-  const data = (await Promise.all([
-    getJSON('/api/navbar/config').catch(() => ({})),
-    getJSON('/api/privacy/config').catch(() => ({})),
-    getJSON('/api/tcping/config').catch(() => ({})),
-  ])) as SettingsData;
+  const prev = settingsCache;
+  // A part that fails to load keeps the copy read before, if any.
+  const data = (await Promise.all(
+    SETTINGS_URLS.map((url, i) =>
+      getJSON(url).catch((err) => {
+        if (err instanceof HttpError && err.status === 401) throw err;
+        return prev ? prev[i] : null;
+      }),
+    ),
+  )) as SettingsData;
   settingsCache = data;
   if (data[0] && data[0].shared_secret) sharedSecret = data[0].shared_secret;
   return data;
 }
 
-function fillSettings([nav, priv, tcp]: SettingsData): void {
-  navbarCfg = nav || {};
-  privacyCfg = priv || {};
-  secretPending = false;
-  pendingShareToken = privacyCfg.share_token || '';
-  pendingShareSeconds = 0;
-
-  $('s-text').value = navbarCfg.text || 'Pulse-DS';
-  $('s-logo').value = navbarCfg.logo || '';
-  $('s-secret').value = navbarCfg.shared_secret || '';
-  $('s-secret').classList.remove('border-[var(--warn)]');
-  (document.getElementById('s-secret-note') as HTMLElement).hidden = true;
-  $('s-show-cards').checked = navbarCfg.hide_cards !== true;
-  $('s-show-tags').checked = navbarCfg.hide_tags !== true;
-  $('s-show-traffic').checked = navbarCfg.show_traffic === true;
-  $('s-glass').checked = navbarCfg.show_glass === true;
-  let code = '';
-  if (navbarCfg.custom_css && String(navbarCfg.custom_css).trim()) code += '<' + 'style>\n' + navbarCfg.custom_css + '\n</' + 'style>';
-  if (navbarCfg.custom_js && String(navbarCfg.custom_js).trim()) {
-    if (code) code += '\n\n';
-    code += String(navbarCfg.custom_js).includes('<' + 'script') ? navbarCfg.custom_js : '<' + 'script>\n' + navbarCfg.custom_js + '\n</' + 'script>';
+function fillSettings([nav, priv, tcp, alerts]: SettingsData): void {
+  settingsLoaded = [nav, priv, tcp, alerts].map((x) => x != null);
+  if (nav) {
+    navbarCfg = nav;
+    secretPending = false;
+    $('s-text').value = navbarCfg.text || 'Pulse-DS';
+    $('s-logo').value = navbarCfg.logo || '';
+    $('s-secret').value = navbarCfg.shared_secret || '';
+    $('s-secret').classList.remove('border-[var(--warn)]');
+    (document.getElementById('s-secret-note') as HTMLElement).hidden = true;
+    $('s-show-cards').checked = navbarCfg.hide_cards !== true;
+    $('s-show-tags').checked = navbarCfg.hide_tags !== true;
+    $('s-show-traffic').checked = navbarCfg.show_traffic === true;
   }
-  $('s-code').value = code;
 
-  $('s-privacy').checked = privacyCfg.enabled === true;
-  syncShareEnabled();
-  $('s-share-hours').value = String(Math.max(1, Math.round((Number(privacyCfg.expires_in_seconds) || 3600) / 3600)));
-  renderShareState(privacyCfg);
+  if (priv) {
+    privacyCfg = priv;
+    pendingShareToken = privacyCfg.share_token || '';
+    pendingShareSeconds = 0;
+    $('s-privacy').checked = privacyCfg.enabled === true;
+    syncShareEnabled();
+    $('s-share-hours').value = String(Math.max(1, Math.round((Number(privacyCfg.expires_in_seconds) || 3600) / 3600)));
+    renderShareState(privacyCfg);
+  }
 
-  $('s-tcp-interval').value = String(Number(tcp?.interval_secs) || 60);
-  const container = document.getElementById('s-tcp-targets') as HTMLElement;
-  container.innerHTML = '';
-  let targets: any[] = Array.isArray(tcp?.targets) ? tcp.targets : [];
-  if (targets.length && typeof targets[0] === 'string') targets = targets.map((a) => ({ name: a, address: a }));
-  if (!targets.length) container.appendChild(targetRow());
-  targets.forEach((x) => container.appendChild(targetRow(x)));
+  if (tcp) {
+    $('s-tcp-interval').value = String(Number(tcp.interval_secs) || 60);
+    const container = document.getElementById('s-tcp-targets') as HTMLElement;
+    container.innerHTML = '';
+    let targets: any[] = Array.isArray(tcp.targets) ? tcp.targets : [];
+    if (targets.length && typeof targets[0] === 'string') targets = targets.map((a) => ({ name: a, address: a }));
+    if (!targets.length) container.appendChild(targetRow());
+    targets.forEach((x) => container.appendChild(targetRow(x)));
+  }
+
+  if (alerts) fillAlerts(alerts);
 }
 
 function collectNavbar(): any {
-  const code = $('s-code').value || '';
-  let css = '';
-  let js = '';
-  for (const m of code.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) css += m[1] + '\n';
-  const tag = 'script';
-  const re = new RegExp('<' + tag + '([^>]*)>([\\s\\S]*?)<\\/' + tag + '>', 'gi');
-  for (const m of code.matchAll(re)) {
-    if (m[1].includes('src=')) js += m[0] + '\n';
-    else js += '<' + tag + '>\n' + m[2].trim() + '\n</' + tag + '>\n';
-  }
-  if (!css && !js && code.trim()) {
-    // Untagged input: best-effort split (CSS-looking lines vs JS-looking lines).
-    let isCss = false;
-    for (const line of code.split('\n')) {
-      const tr = line.trim();
-      if (tr.startsWith('/*') || tr.startsWith('.') || tr.startsWith('#') || tr.includes('{')) isCss = true;
-      else if (/^(\/\/|function|var |let |const |console\.)/.test(tr)) isCss = false;
-      if (isCss) css += line + '\n';
-      else if (tr) js += line + '\n';
-    }
-  }
   return {
     text: $('s-text').value.trim() || 'Pulse-DS',
     logo: $('s-logo').value.trim(),
     shared_secret: $('s-secret').value,
-    custom_css: css.trim(),
-    custom_js: js.trim(),
     show_traffic: $('s-show-traffic').checked,
-    show_glass: $('s-glass').checked,
     hide_tags: !$('s-show-tags').checked,
     hide_cards: !$('s-show-cards').checked,
   };
@@ -860,11 +939,16 @@ async function saveSettings(): Promise<void> {
   btn.textContent = t('common.saving');
   showError('settings-error', '');
   try {
+    const part = stab === 'privacy' ? 1 : stab === 'tcping' ? 2 : stab === 'alerts' ? 3 : 0;
+    if (!settingsLoaded[part]) {
+      showError('settings-error', t('settings.notLoaded'));
+      return;
+    }
     if (stab === 'general' || stab === 'display') {
       await sendJSON('POST', '/api/navbar/config', collectNavbar());
       modals.settings.close();
-      // The page reloads to take on the new name, look and code, and says
-      // "saved" once it is back: a toast shown now would last 0.3 s.
+      // The page reloads to take on the new name and icon, and says "saved"
+      // once it is back: a toast shown now would last 0.3 s.
       try {
         sessionStorage.setItem(SAVED_KEY, '1');
       } catch {
@@ -915,6 +999,14 @@ async function saveSettings(): Promise<void> {
       toast(t('settings.saved'), 'ok');
       modals.settings.close();
       fetchSettings().catch(() => {});
+      return;
+    }
+    if (stab === 'alerts') {
+      // A wrong field is marked in place; nothing else to say then.
+      if (!(await saveAlerts())) return;
+      toast(t('settings.saved'), 'ok');
+      modals.settings.close();
+      fetchSettings().catch(() => {});
     }
   } catch (err) {
     if (err instanceof HttpError && err.status === 401) return redirectToLogin('/admin');
@@ -925,20 +1017,22 @@ async function saveSettings(): Promise<void> {
   }
 }
 
+/** The settings dialog, at the part the menu named. */
+async function openSettings(tab: STab): Promise<void> {
+  showSTab(tab);
+  const cached = settingsCache;
+  if (cached) fillSettings(cached);
+  settingsEdited = false;
+  modals.settings.open();
+  try {
+    const fresh = await fetchSettings();
+    if (modals.settings.isOpen && (!cached || !settingsEdited)) fillSettings(fresh);
+  } catch (err) {
+    fail(err, 'settings.saveFailed');
+  }
+}
+
 function setupSettings(): void {
-  document.getElementById('settings-btn')?.addEventListener('click', async () => {
-    showSTab('general');
-    const cached = settingsCache;
-    if (cached) fillSettings(cached);
-    settingsEdited = false;
-    modals.settings.open();
-    try {
-      const fresh = await fetchSettings();
-      if (modals.settings.isOpen && (!cached || !settingsEdited)) fillSettings(fresh);
-    } catch (err) {
-      fail(err, 'settings.saveFailed');
-    }
-  });
   // Typing, toggling, adding or removing a target, regenerating: anything but
   // switching tabs or closing counts as editing.
   const settingsRoot = document.getElementById('settings-modal') as HTMLElement;
@@ -1000,24 +1094,27 @@ function setupSettings(): void {
     c.appendChild(row);
     (row.querySelector('.t-name') as HTMLInputElement)?.focus();
   });
+  setupAlerts();
 }
 
 /* ------------------------------------------------------------------ */
 /* Password / backup / logout / refresh                                 */
 /* ------------------------------------------------------------------ */
+let openPassword: () => void = () => {};
+
 function setupPassword(): void {
   const form = document.getElementById('password-form') as HTMLFormElement;
   const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
   // The length rule is already written under the field: when it is broken,
   // that line turns red instead of being repeated under the form.
   const hint = document.getElementById('pw-new-hint') as HTMLElement;
-  document.getElementById('password-btn')?.addEventListener('click', () => {
+  openPassword = () => {
     form.reset();
     clearInvalid(form);
     hint.classList.remove('is-error');
     showError('password-error', '');
     modals.password.open();
-  });
+  };
   form.addEventListener('input', (e) => {
     (e.target as HTMLElement).removeAttribute('aria-invalid');
     if (e.target === field('new')) hint.classList.remove('is-error');
@@ -1070,51 +1167,83 @@ function setupPassword(): void {
   });
 }
 
-function setupBackup(): void {
-  const btn = document.getElementById('backup-btn') as HTMLButtonElement;
-  btn?.addEventListener('click', async () => {
-    const token = adminToken();
-    if (!token) return redirectToLogin('/admin');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    btn.classList.add('animate-pulse');
-    try {
-      const res = await fetch(apiBase() + '/api/admin/backup', { headers: { Authorization: 'Bearer ' + token } });
-      if (res.status === 401) return redirectToLogin('/admin');
-      if (!res.ok) throw new HttpError(res.status, '');
-      const disp = res.headers.get('Content-Disposition') || '';
-      const m = disp.match(/filename=([^;]+)/);
-      const pad = (n: number) => (n < 10 ? '0' + n : String(n));
-      const d = new Date();
-      let filename = `pulse-backup-${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z.db`;
-      if (m && m[1]) filename = m[1].replace(/^"|"$/g, '').trim();
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
-    } catch (err) {
-      toast(t('admin.backupFailed', { msg: errorText(err) }), 'err', 5000);
-    } finally {
-      btn.disabled = false;
-      btn.classList.remove('animate-pulse');
-    }
+const downloading = new Set<string>();
+
+/**
+ * Download a file only an admin may have (the header carries the token, so
+ * a plain link cannot): saved under the name the server gives it, or under
+ * `fallback`.
+ */
+async function download(path: string, fallback: string, failKey: string): Promise<void> {
+  const token = adminToken();
+  if (!token) return redirectToLogin('/admin');
+  if (downloading.has(path)) return;
+  downloading.add(path);
+  try {
+    const res = await fetch(apiBase() + path, { headers: { Authorization: 'Bearer ' + token } });
+    if (res.status === 401) return redirectToLogin('/admin');
+    if (!res.ok) throw new HttpError(res.status, '');
+    const disp = res.headers.get('Content-Disposition') || '';
+    const m = disp.match(/filename=([^;]+)/);
+    const filename = m && m[1] ? m[1].replace(/^"|"$/g, '').trim() : fallback;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (err) {
+    toast(t(failKey, { msg: errorText(err) }), 'err', 5000);
+  } finally {
+    downloading.delete(path);
+  }
+}
+
+function stamp(): string {
+  const pad = (n: number) => (n < 10 ? '0' + n : String(n));
+  const d = new Date();
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+}
+
+/** The database, as the server names it. */
+function runBackup(): Promise<void> {
+  return download('/api/admin/backup', `pulse-backup-${stamp()}.db`, 'admin.backupFailed');
+}
+
+/** Every server's hardware as a spreadsheet (CSV), in the page's language. */
+function runInventory(): Promise<void> {
+  return download(`/api/admin/inventory?lang=${getLang()}`, `pulse-ds-inventory-${stamp().slice(0, 8)}.csv`, 'admin.inventoryFailed');
+}
+
+async function logout(): Promise<void> {
+  // End the session on the server too, so its token stops working at once;
+  // sign out here even when the server cannot be reached.
+  const { url, init } = authed('/api/auth/logout', { method: 'POST', keepalive: true, signal: AbortSignal.timeout(3000) });
+  await fetch(url, init).catch(() => {});
+  clearAdminToken();
+  window.location.href = '/login?redirect=' + encodeURIComponent('/admin');
+}
+
+/** The console's menu: each part of the settings, the event log, the downloads, the password, signing out. */
+function setupMenu(): void {
+  const btn = document.getElementById('settings-btn');
+  const menu = document.getElementById('admin-menu');
+  if (!btn || !menu) return;
+  menuButton(btn, menu, (item) => {
+    const what = item.dataset.menu || '';
+    if (what === 'general' || what === 'display' || what === 'privacy' || what === 'tcping' || what === 'alerts') openSettings(what);
+    else if (what === 'events') openEvents();
+    else if (what === 'inventory') runInventory();
+    else if (what === 'backup') runBackup();
+    else if (what === 'password') openPassword();
+    else if (what === 'logout') logout();
   });
 }
 
 function setupMisc(): void {
-  document.getElementById('logout-btn')?.addEventListener('click', async () => {
-    // End the session on the server too, so its token stops working at once;
-    // sign out here even when the server cannot be reached.
-    const { url, init } = authed('/api/auth/logout', { method: 'POST', keepalive: true, signal: AbortSignal.timeout(3000) });
-    await fetch(url, init).catch(() => {});
-    clearAdminToken();
-    window.location.href = '/login?redirect=' + encodeURIComponent('/admin');
-  });
   const refresh = document.getElementById('refresh-btn') as HTMLButtonElement;
   refresh?.addEventListener('click', async () => {
     if (refresh.disabled) return;
@@ -1196,7 +1325,7 @@ async function boot(): Promise<void> {
   const ok = await gate();
   if (!ok) return;
 
-  ['add', 'edit', 'delete', 'install', 'settings', 'regen', 'password'].forEach((k) => {
+  ['add', 'edit', 'delete', 'install', 'settings', 'regen', 'password', 'events'].forEach((k) => {
     modals[k] = new Modal(document.getElementById(`${k}-modal`) as HTMLElement);
   });
   wireList();
@@ -1208,7 +1337,8 @@ async function boot(): Promise<void> {
   setupInstall();
   setupSettings();
   setupPassword();
-  setupBackup();
+  setupEvents(modals.events);
+  setupMenu();
   setupMisc();
   startStream();
 
@@ -1217,9 +1347,10 @@ async function boot(): Promise<void> {
     list.innerHTML = '';
     paint();
     applyI18n(document);
+    relabelAlerts();
+    relabelEvents();
   });
   window.addEventListener('beforeunload', () => sse?.close());
-  document.documentElement.setAttribute('data-lang', getLang());
 
   // Appear complete: give the first list a moment rather than show a
   // "Loading…" line that the rows then replace.

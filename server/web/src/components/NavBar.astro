@@ -3,37 +3,41 @@ import Icon from './Icon.astro';
 import ThemeMenu from './ThemeMenu.astro';
 interface Props {
   page?: 'home' | 'admin';
+  /** DS's live indicator (the dashboard's stream). */
   showLive?: boolean;
 }
 const { page = 'home', showLive = false } = Astro.props;
 ---
 
-<header class="topbar">
-  <div class="mx-auto max-w-7xl page-x h-14 flex items-center justify-between gap-3">
-    <a href="/" class="flex items-center gap-2.5 min-w-0" id="brand-link">
-      <span id="brand-logo" class="inline-flex w-7 h-7 items-center justify-center rounded-lg text-[var(--text)] shrink-0" aria-hidden="true">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" class="default-logo">
-          <path class="pulse-beat" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M6.5 12h2l2-6 3 18 2.5-12h2" />
+<!-- Pulse's framed top bar: the mark and the site's name, then DS's live
+     indicator (dashboard), the language, theme and admin (or home) buttons. -->
+<header class="topbar page-x">
+  <div class="topbar-bar page-w">
+    <a href="/" class="brand" id="brand-link">
+      <span id="brand-logo" class="brand-logo" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" class="default-logo">
+          <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M6.5 12h2l2-6 3 18 2.5-12h2" />
           <path stroke="currentColor" stroke-linecap="round" stroke-width="1.8" d="M2.5 12h2M19.5 12h2" opacity="0.5" />
         </svg>
       </span>
-      <span id="brand-text" class="brand-name truncate">Pulse-DS</span>
+      <span id="brand-text" class="brand-name">Pulse-DS</span>
     </a>
-    <div class="flex items-center gap-1.5 sm:gap-2">
+    <div class="topbar-tools">
       {showLive && (
-        <span id="live-indicator" class="live" data-state="connecting" title="">
+        <span id="live-indicator" class="live" data-state="connecting">
           <span class="dot"></span>
-          <span id="live-text" data-i18n="live.reconnecting">Connecting</span>
+          <span id="live-text" data-i18n="live.connecting">Connecting</span>
+          <span id="live-sr" class="sr-only" role="status"></span>
         </span>
       )}
-      <button id="lang-btn" class="icon-btn" type="button" data-i18n-title="common.language" title="Language">
-        <Icon name="languages" size={17} />
+      <button id="lang-btn" class="nav-btn" type="button" data-i18n-title="common.language" title="Language" aria-label="Language">
+        <Icon name="languages" size={19} />
       </button>
       <ThemeMenu />
       {page === 'admin' ? (
-        <a href="/" class="icon-btn" data-i18n-title="common.home" title="Home"><Icon name="home" size={17} /></a>
+        <a href="/" class="nav-btn" data-i18n-title="common.home" title="Home" aria-label="Home"><Icon name="home" size={19} /></a>
       ) : (
-        <a href="/admin" class="icon-btn" data-i18n-title="common.admin" title="Admin"><Icon name="user" size={17} /></a>
+        <a href="/admin" class="nav-btn" data-i18n-title="common.admin" title="Admin" aria-label="Admin"><Icon name="user" size={19} /></a>
       )}
     </div>
   </div>

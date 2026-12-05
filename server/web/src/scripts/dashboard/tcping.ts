@@ -1,21 +1,27 @@
 /**
- * TCPing panel for the detail dialog.
+ * TCPing panel for the detail dialog: Pulse's chart card.
  *
- *   title · covered time span                 average · packet loss
- *   [target: now / avg / loss] [target …] [target …]
+ *   TCPing latency                                  [⟲ 24 hours ⌄]
+ *   TCP handshake time of each probe
  *   chart (SVG polylines, one colour per target)
+ *        ■ name  average  loss    ■ name  average    ■ …
  *
- * The chart is plain SVG: the browser rasterises it at the display's native
- * resolution exactly like the surrounding text, so lines and tick labels stay
- * crisp on any pixel ratio, zoom level or scaled display — none of the canvas
- * backing-store pitfalls, and no chart library to ship. Data comes from
+ * The range (1, 6, 12 or 24 hours) is cut from the last day of samples on
+ * this side, so changing it fetches nothing; the legend gives each target's
+ * average and loss over it, and a key picks its line. The chart is plain SVG:
+ * the browser rasterises it at the display's native resolution exactly like
+ * the surrounding text, so lines and tick labels stay crisp on any pixel
+ * ratio, zoom level or scaled display — none of the canvas backing-store
+ * pitfalls, and no chart library to ship. Data comes from
  * /api/tcping/history (last 24 h), fetched as the pointer heads for the tab
  * and again whenever a new sample lands.
  */
 import { esc, attr, sepsHtml } from '../core/dom';
 import { getJSON } from '../core/api';
 import { dateTime, timeHM } from '../core/format';
-import { t } from '../core/i18n';
+import { t, tn } from '../core/i18n';
+import { icon } from '../core/icons';
+import { menuButton } from '../core/menu';
 import type { Server } from './state';
 
 export interface TCPingTarget {
@@ -33,6 +39,7 @@ const series = (i: number) => `var(--series-${(i % 8) + 1})`;
 const LOSS_MS = 1000;
 const DAY = 24 * 60 * 60 * 1000;
 const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 
 /* ------------------------------------------------------------------ */
 /* Config cache                                                         */
@@ -151,9 +158,8 @@ interface Cluster {
   vals: Map<string, number | null>;
 }
 interface TargetStats {
-  latest: number | null;
-  hasLatest: boolean;
-  avg: number;
+  /** Average of the answered probes; null when none answered. */
+  avg: number | null;
   loss: number;
   count: number;
 }
@@ -171,21 +177,57 @@ interface Layout {
   hoverReach: number;
 }
 
+/** The chart's time ranges in hours, as in Pulse. */
+const RANGES = [1, 6, 12, 24] as const;
+type RangeHours = (typeof RANGES)[number];
+const RANGE_KEY = 'pulse.tcpingRange';
+
+const isRange = (v: number): v is RangeHours => (RANGES as readonly number[]).includes(v);
+
+/**
+ * The range last picked in this browser. A phone starts on the last hour:
+ * a day of probes on a chart 300 px wide is a solid band, not a line.
+ */
+function loadRange(): RangeHours {
+  try {
+    const v = Number(localStorage.getItem(RANGE_KEY));
+    if (isRange(v)) return v;
+  } catch {
+    /* storage blocked: the default */
+  }
+  return window.matchMedia('(max-width: 639px)').matches ? 1 : 24;
+}
+
+function saveRange(h: RangeHours): void {
+  try {
+    localStorage.setItem(RANGE_KEY, String(h));
+  } catch {
+    /* kept for this page only */
+  }
+}
+
+const rangeLabel = (h: number) => tn('tcping.range', h);
+
 export class TCPingPanel {
   private root: HTMLElement;
   private systemId = '';
   private sig = '';
   private cfg: TCPingConfig | null = null;
   private active: string | null = null;
+  /** The day of samples as fetched; `data` and `clusters` hold the chosen range of it. */
+  private all = new Map<string, Point[]>();
   private data = new Map<string, Point[]>();
   private clusters: Cluster[] = [];
+  /** Kept across hosts for this page even where the browser stores nothing. */
+  private range: RangeHours = loadRange();
   private layout: Layout | null = null;
   private hover = -1;
-  private serverStats: { avg: number; loss: number } | null = null;
   private skipped = new Set<string>();
   private loading = false;
+  private loaded = false;
   private token = 0;
   private observer: ResizeObserver | null = null;
+  private disposeMenu: (() => void) | null = null;
   private renderQueued = false;
 
   constructor(root: HTMLElement) {
@@ -205,11 +247,11 @@ export class TCPingPanel {
     const cfg = await getTCPingConfig();
     if (this.systemId !== s.id) return;
     if (!cfg || !cfg.targets.length) {
-      this.root.innerHTML = `<div class="subcard p-6 text-center text-[13px] t-3">${esc(t('tcping.notConfigured'))}</div>`;
+      this.root.innerHTML = `<div class="d-card p-6 text-center text-[13px] t-3">${esc(t('tcping.notConfigured'))}</div>`;
       return;
     }
     this.cfg = cfg;
-    this.renderShell(cfg);
+    this.renderShell();
     await this.load(false);
   }
 
@@ -242,45 +284,51 @@ export class TCPingPanel {
   private teardown(): void {
     this.observer?.disconnect();
     this.observer = null;
+    this.disposeMenu?.();
+    this.disposeMenu = null;
     this.cfg = null;
     this.active = null;
-    this.data.clear();
+    this.all = new Map();
+    this.data = new Map();
     this.clusters = [];
     this.layout = null;
     this.hover = -1;
-    this.serverStats = null;
     this.skipped = new Set();
+    this.loaded = false;
   }
 
   /* ---------------- shell ---------------- */
 
-  private renderShell(cfg: TCPingConfig): void {
-    const targets = cfg.targets
-      .map(
-        (tg, i) =>
-          `<button type="button" class="tp-target" data-target="${attr(tg.address)}" aria-pressed="false" title="${attr(tg.name && tg.name !== tg.address ? `${tg.name} · ${tg.address}` : tg.address)}">
-            <span class="tp-name"><span class="dot" style="background:${series(i)}"></span><span class="truncate min-w-0">${esc(tg.name || tg.address)}</span></span>
-            <span class="tp-stats"><span><span>${esc(t('tcping.latest'))}</span><b data-tp-latest>—</b></span><span><span>${esc(t('tcping.avg'))}</span><b data-tp-avg>—</b></span><span><span>${esc(t('tcping.lossShort'))}</span><b data-tp-loss>—</b></span></span>
-          </button>`,
-      )
-      .join('');
+  private renderShell(): void {
+    const ranges = RANGES.map(
+      (h) =>
+        `<button type="button" class="menu-item" role="menuitemradio" aria-checked="false" data-range="${h}"><span class="mark"><span class="mark-dot"></span></span><span>${esc(rangeLabel(h))}</span></button>`,
+    ).join('');
     this.root.innerHTML = `
-      <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 mb-3">
-        <div class="section-title mb-0"><span>${esc(t('tcping.titleBase'))}</span><span class="n" data-tp="span"></span></div>
-        <div class="flex items-center gap-4 text-[12px] t-3">
-          <span>${esc(t('tcping.avg'))} <b class="t-1 tnum" data-tp="avg">—</b></span>
-          <span>${esc(t('tcping.loss'))} <b class="t-1 tnum" data-tp="loss">—</b></span>
+      <section class="tp-card">
+        <div class="tp-head">
+          <div class="min-w-0">
+            <h3 class="tp-title">${esc(t('tcping.titleBase'))}</h3>
+            <p class="tp-sub">${esc(t('tcping.subtitle'))}</p>
+          </div>
+          <div class="relative flex shrink-0">
+            <button type="button" class="tp-range-btn" data-tp="range-btn" aria-haspopup="menu" aria-expanded="false">${icon('history', 14)}<span data-tp="range-label"></span>${icon('chevron-down', 14)}</button>
+            <div class="menu tp-range-menu" role="menu" data-tp="range-menu" aria-label="${attr(t('tcping.rangeTitle'))}" hidden>${ranges}</div>
+          </div>
         </div>
-      </div>
-      <div class="tp-targets mb-3">${targets}</div>
-      <div class="tp-frame" data-tp="frame">
-        <div class="tp-status" data-tp="status"><span class="spinner"></span></div>
-        <svg class="tp-svg is-hidden" data-tp="svg" role="img" aria-label="${attr(t('tcping.titleBase'))}"></svg>
-        <div class="tp-tip" data-tp="tip" hidden></div>
-      </div>`;
-    this.root.querySelectorAll<HTMLButtonElement>('[data-target]').forEach((btn) => {
-      btn.addEventListener('click', () => this.setActive(btn.dataset.target === this.active ? null : btn.dataset.target || null));
+        <div class="tp-frame" data-tp="frame">
+          <div class="tp-status" data-tp="status"><span class="spinner"></span></div>
+          <svg class="tp-svg is-hidden" data-tp="svg" role="img" aria-label="${attr(t('tcping.titleBase'))}"></svg>
+          <div class="tp-tip" data-tp="tip" hidden></div>
+        </div>
+        <div class="tp-legend" data-tp="legend"></div>
+      </section>`;
+    this.syncRange();
+    this.q('legend').addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-target]');
+      if (btn) this.setActive(btn.dataset.target === this.active ? null : btn.dataset.target || null);
     });
+    this.disposeMenu = menuButton(this.q('range-btn'), this.q('range-menu'), (item) => this.setRange(Number(item.dataset.range)));
     const frame = this.q('frame');
     frame.addEventListener('pointermove', (e) => this.onPointer(e));
     frame.addEventListener('pointerdown', (e) => this.onPointer(e));
@@ -296,13 +344,32 @@ export class TCPingPanel {
     return this.root.querySelector(`[data-tp="${name}"]`) as HTMLElement;
   }
 
+  /** A key in the legend picks its line (the others fade); again, all lines. */
   private setActive(address: string | null): void {
     this.active = address;
     this.root.querySelectorAll<HTMLButtonElement>('[data-target]').forEach((btn) => {
       btn.setAttribute('aria-pressed', String(btn.dataset.target === address));
     });
     this.renderChart();
-    this.updateStats();
+  }
+
+  private setRange(h: number): void {
+    if (!isRange(h)) return;
+    if (h !== this.range) {
+      this.range = h;
+      saveRange(h);
+    }
+    this.syncRange();
+    if (this.loaded) this.applyRange();
+  }
+
+  /** The range button's label and the menu's dot. */
+  private syncRange(): void {
+    const label = rangeLabel(this.range);
+    const el = this.q('range-label');
+    if (el) el.textContent = label;
+    this.q('range-btn')?.setAttribute('aria-label', t('tcping.rangeAria', { r: label }));
+    this.root.querySelectorAll<HTMLElement>('[data-range]').forEach((i) => i.setAttribute('aria-checked', String(Number(i.dataset.range) === this.range)));
   }
 
   private status(html: string): void {
@@ -329,13 +396,16 @@ export class TCPingPanel {
       try {
         res = await history(id, this.sig);
       } catch {
-        if (!incremental && token === this.token) this.status(esc(t('common.noData')));
+        // A refresh that fails keeps the chart it has; a first load that
+        // fails still names the targets, without values.
+        if (!incremental && token === this.token) {
+          this.updateStats();
+          this.status(esc(t('common.noData')));
+        }
         return;
       }
       if (token !== this.token || this.systemId !== id) return;
       const results: any[] = Array.isArray(res) ? res : Array.isArray(res?.results) ? res.results : [];
-      this.serverStats =
-        res && !Array.isArray(res) && res.stats ? { avg: Number(res.stats.avg_latency) || 0, loss: Number(res.stats.packet_loss_rate) || 0 } : null;
       const cutoff = Date.now() - DAY;
       const byTarget = new Map<string, Point[]>();
       cfg.targets.forEach((tg) => byTarget.set(tg.address, []));
@@ -348,97 +418,96 @@ export class TCPingPanel {
         arr.push({ x: ts, y: lat == null || !Number.isFinite(lat) || lat <= 0 || lat > LOSS_MS ? null : lat });
       }
       byTarget.forEach((arr) => arr.sort((a, b) => a.x - b.x));
-      this.data = byTarget;
-      this.clusters = clusterSamples(byTarget, cfg.interval_secs);
-      this.updateSpan();
-      this.updateStats();
-      if (!this.clusters.length) {
-        if (incremental && this.layout) return;
-        const noRoute = cfg.targets.every((tg) => this.skipped.has(tg.address));
-        this.status(esc(t(noRoute ? 'tcping.noRouteAll' : 'tcping.noData')));
-        return;
-      }
-      this.status('');
-      this.renderChart();
+      this.all = byTarget;
+      this.loaded = true;
+      this.applyRange();
     } finally {
       if (token === this.token) this.loading = false;
     }
   }
 
-  private statsFor(address: string | null): TargetStats {
-    let total = 0;
-    let ok = 0;
-    let sum = 0;
-    let latest: number | null = null;
-    let hasLatest = false;
-    let latestTs = -1;
-    this.data.forEach((points, addr) => {
-      if (address && addr !== address) return;
-      for (const p of points) {
-        total++;
-        if (p.y != null) {
-          ok++;
-          sum += p.y;
-        }
+  /** Cut the chosen range out of the day's samples, then the legend and the chart. */
+  private applyRange(): void {
+    const cfg = this.cfg;
+    if (!cfg) return;
+    const from = Date.now() - this.range * HOUR;
+    const data = new Map<string, Point[]>();
+    this.all.forEach((pts, addr) => {
+      // Sorted by time: the first sample inside the range, by halving.
+      let lo = 0;
+      let hi = pts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid].x < from) lo = mid + 1;
+        else hi = mid;
       }
-      const last = points[points.length - 1];
-      if (last && last.x > latestTs) {
-        latestTs = last.x;
-        latest = last.y;
-        hasLatest = true;
-      }
+      data.set(addr, lo ? pts.slice(lo) : pts);
     });
-    return { latest, hasLatest, avg: ok ? sum / ok : 0, loss: total ? ((total - ok) / total) * 100 : 0, count: total };
-  }
-
-  private updateStats(): void {
-    this.root.querySelectorAll<HTMLElement>('[data-target]').forEach((btn) => {
-      const st = this.statsFor(btn.dataset.target || '');
-      const set = (sel: string, v: string) => {
-        const e = btn.querySelector<HTMLElement>(sel);
-        if (e && e.textContent !== v) e.textContent = v;
-      };
-      const noRoute = !st.count && this.skipped.has(btn.dataset.target || '');
-      set('[data-tp-latest]', noRoute ? t('tcping.noRoute') : !st.hasLatest ? '—' : st.latest == null ? t('tcping.timeoutShort') : fmtMs(st.latest));
-      const title = btn.dataset.title || (btn.dataset.title = btn.title);
-      const want = noRoute ? `${title}\n${t('tcping.noRouteHint')}` : title;
-      if (btn.title !== want) btn.title = want;
-      set('[data-tp-avg]', st.count ? fmtMs(st.avg) : '—');
-      set('[data-tp-loss]', st.count ? fmtLoss(st.loss) : '—');
-    });
-    // Header totals: server-side stats for "all targets", client-side for a selection.
-    const avgEl = this.q('avg');
-    const lossEl = this.q('loss');
-    const all = this.statsFor(this.active);
-    let avg = all.avg;
-    let loss = all.loss;
-    if (!this.active && this.serverStats && this.serverStats.avg > 0) {
-      avg = this.serverStats.avg;
-      loss = this.serverStats.loss;
-    }
-    if (avgEl) avgEl.textContent = all.count ? fmtMs(avg) : '—';
-    if (lossEl) lossEl.textContent = all.count ? fmtLoss(loss) : '—';
-  }
-
-  private updateSpan(): void {
-    const el = this.q('span');
-    if (!el) return;
-    let min = Infinity;
-    let max = -Infinity;
-    this.data.forEach((pts) => {
-      if (pts.length) {
-        min = Math.min(min, pts[0].x);
-        max = Math.max(max, pts[pts.length - 1].x);
-      }
-    });
-    if (!Number.isFinite(min)) {
-      el.textContent = '';
+    this.data = data;
+    this.clusters = clusterSamples(data, cfg.interval_secs);
+    this.updateStats();
+    if (!this.clusters.length) {
+      // Nothing to point at: no readout from the last chart's geometry.
+      this.layout = null;
+      const noRoute = cfg.targets.every((tg) => this.skipped.has(tg.address));
+      this.status(esc(noRoute ? t('tcping.noRouteAll') : tn('tcping.noData', this.range)));
       return;
     }
-    const span = max - min;
-    if (span >= 22 * 3600 * 1000) el.textContent = t('tcping.span24h');
-    else if (span >= 3600 * 1000) el.textContent = t('tcping.spanHours', { n: Math.round(span / 3600000) });
-    else el.textContent = t('tcping.spanMinutes', { n: Math.max(1, Math.round(span / MINUTE)) });
+    this.status('');
+    this.renderChart();
+  }
+
+  private statsFor(address: string): TargetStats {
+    const pts = this.data.get(address) || [];
+    let ok = 0;
+    let sum = 0;
+    for (const p of pts) {
+      if (p.y != null) {
+        ok++;
+        sum += p.y;
+      }
+    }
+    return { avg: ok ? sum / ok : null, loss: pts.length ? ((pts.length - ok) / pts.length) * 100 : 0, count: pts.length };
+  }
+
+  /**
+   * The legend's keys: one per target, each picking its line. They are made
+   * with their first values, not before (the row's height is held meanwhile):
+   * a key that took its value later would widen and push the centred row
+   * sideways.
+   */
+  private keysHtml(cfg: TCPingConfig): string {
+    return cfg.targets
+      .map((tg, i) => {
+        const title = tg.name && tg.name !== tg.address ? `${tg.name} · ${tg.address}` : tg.address;
+        return `<button type="button" class="tp-key" data-target="${attr(tg.address)}" data-title="${attr(title)}" aria-pressed="${tg.address === this.active}" title="${attr(title)}"><span class="tp-swatch" style="background:${series(i)}"></span><span class="tp-key-name">${esc(tg.name || tg.address)}</span><span class="tp-key-val" data-tp-avg></span><span class="tp-key-val" data-tp-loss hidden></span></button>`;
+      })
+      .join('');
+  }
+
+  /** Each key's average and loss over the range: the loss only when there is some. */
+  private updateStats(): void {
+    const legend = this.q('legend');
+    if (!legend || !this.cfg) return;
+    if (!legend.childElementCount) legend.innerHTML = this.keysHtml(this.cfg);
+    const set = (e: HTMLElement | null, v: string) => {
+      if (e && e.textContent !== v) e.textContent = v;
+    };
+    legend.querySelectorAll<HTMLElement>('[data-target]').forEach((btn) => {
+      const addr = btn.dataset.target || '';
+      const st = this.statsFor(addr);
+      const noRoute = !st.count && this.skipped.has(addr);
+      set(btn.querySelector<HTMLElement>('[data-tp-avg]'), noRoute ? t('tcping.noRoute') : st.avg == null ? '—' : fmtMs(st.avg));
+      const loss = btn.querySelector<HTMLElement>('[data-tp-loss]');
+      if (loss) {
+        const shown = st.count > 0 && st.loss > 0;
+        set(loss, shown ? t('tcping.lossValue', { v: fmtLoss(st.loss) }) : '');
+        loss.hidden = !shown;
+      }
+      const title = btn.dataset.title || '';
+      const want = noRoute ? `${title}\n${t('tcping.noRouteHint')}` : title;
+      if (btn.title !== want) btn.title = want;
+    });
   }
 
   /* ---------------- chart ---------------- */
@@ -467,9 +536,9 @@ export class TCPingPanel {
     for (let v = 0; v <= yMax + 1e-9; v += step) yLabels.push(v);
     const labelChars = Math.max(...yLabels.map((v) => `${fmtTick(v)} ms`.length));
     const left = 10 + Math.round(labelChars * 7); // ~7 px per tabular digit at the 12 px tick size
-    const right = width - 10;
-    const top = 10;
-    const bottom = height - 24;
+    const right = width - 6;
+    const top = 8;
+    const bottom = height - 22;
     const x = (ts: number) => left + ((ts - xMin) / (xMax - xMin)) * (right - left);
     const y = (ms: number) => bottom - (ms / yMax) * (bottom - top);
     const xs = clusters.map((c) => x(c.x));
@@ -498,7 +567,7 @@ export class TCPingPanel {
     for (const ts of timeTicks(xMin, xMax, Math.max(3, Math.floor((right - left) / 110)))) {
       const px = x(ts);
       const anchor = px < left + 28 ? 'start' : px > right - 28 ? 'end' : 'middle';
-      parts.push(`<text x="${px.toFixed(1)}" y="${height - 7}" text-anchor="${anchor}">${esc(timeHM(new Date(ts)))}</text>`);
+      parts.push(`<text x="${px.toFixed(1)}" y="${height - 5}" text-anchor="${anchor}">${esc(timeHM(new Date(ts)))}</text>`);
     }
     parts.push('</g><g class="tp-lines">');
     // One path per target; timeouts, missing cycles and gaps in time break the line.
@@ -707,9 +776,9 @@ function fmtMs(v: number): string {
 }
 
 /**
- * One rule for the header total and every target card: whole percent, with a
- * decimal only below 1% where it carries meaning (0%, <0.1%, 0.4%, 5%, 12%).
- * 0.96% rounds to "1%", not "1.0%".
+ * One rule for every key of the legend: whole percent, with a decimal only
+ * below 1% where it carries meaning (<0.1%, 0.4%, 5%, 12%). 0.96% rounds to
+ * "1%", not "1.0%".
  */
 function fmtLoss(v: number): string {
   if (!(v > 0)) return '0%';

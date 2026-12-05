@@ -1,10 +1,11 @@
-/** One server row: initial render + in-place patching for live updates. */
+/** One server row (a table row, a card or a phone row): render and patch in place. */
 import { esc, attr } from '../core/dom';
 import { dateTime, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
-import { flagIcon, icon, osGlyph, remoteIconHtml } from '../core/icons';
+import { flagHtml, icon, locationTitle, osMarkHtml } from '../core/icons';
 import { getLang, t } from '../core/i18n';
 import type { HealthKey, Server } from './state';
 
+/** Beszel's four steps: under 70 %, 70–80 %, 80–90 %, 90 % and over. */
 export function fillClass(v: number, online: boolean): string {
   if (!online) return 'fill-off';
   if (v >= 90) return 'fill-crit';
@@ -23,17 +24,27 @@ export function healthPill(s: Server, _size: 'sm' | 'md' = 'sm'): string {
   return `<span class="health-text ${cls}" title="${attr(title)}">${esc(label)}</span>`;
 }
 
+/** A reading's name: out of sight in the table (its heading names it), shown on a card and a phone. */
+function label(text: string): string {
+  return `<span class="m-label"><span>${esc(text)}</span></span>`;
+}
+
+/** The bar's width: whole percents, as in Beszel (see patchRow for its easing). */
+function barWidth(v: number): number {
+  return Math.max(0, Math.min(100, Math.round(v)));
+}
+
 // A host that has never reported has no readings, only zero-filled defaults:
 // show a dash and an empty track rather than "0.0%" that looks measured.
-function meter(field: string, label: string, v: number, s: Server): string {
+function meter(field: string, name: string, v: number, s: Server): string {
   const shown = s.reported ? `${v.toFixed(1)}%` : '—';
-  const width = s.reported ? v.toFixed(1) : '0';
-  return `<span class="m-label">${esc(label)}</span><div class="meter"><span class="meter-val" data-f="${field}-val">${shown}</span><div class="meter-track"><div class="meter-fill ${fillClass(v, s.online)}" data-f="${field}-fill" style="width:${width}%"></div></div></div>`;
+  const width = s.reported ? barWidth(v) : 0;
+  return `${label(name)}<div class="meter"><span class="meter-val" data-f="${field}-val">${shown}</span><div class="meter-track"><div class="meter-fill ${fillClass(v, s.online)}" data-f="${field}-fill" style="width:${width}%"></div></div></div>`;
 }
 
 function netHtml(s: Server): string {
   if (!s.reported) return '<span class="t-3">—</span>';
-  return `<span class="net-dir"><span class="t-3">↓</span><span data-f="net-in">${esc(speedMiB(s.netIn))}</span></span><span class="net-dir"><span class="t-3">↑</span><span data-f="net-out">${esc(speedMiB(s.netOut))}</span></span>`;
+  return `<span class="net-dir"><span aria-hidden="true">↓</span><span class="sr-only">${esc(t('detail.download'))}</span><span data-f="net-in">${esc(speedMiB(s.netIn))}</span></span><span class="net-dir"><span aria-hidden="true">↑</span><span class="sr-only">${esc(t('detail.upload'))}</span><span data-f="net-out">${esc(speedMiB(s.netOut))}</span></span>`;
 }
 
 // What the uptime slot says: the uptime while online; for a host that went
@@ -50,27 +61,29 @@ function uptimeState(s: Server, zh: boolean): { text: string; title: string } {
   };
 }
 
-export function locationHtml(s: Server, withText = false): string {
-  if (!s.location) return `<span class="t-3 text-[12px]">—</span>`;
-  const f = flagIcon(s.location);
-  const flag = f ? remoteIconHtml(f, 'flag-icon', s.location, withText ? '' : 'text') : '';
-  // A name with no flag is shown as text, cut to the cell (the table column is
-  // 56px wide) with the whole name on hover.
-  const text = withText || !f ? `<span class="text-[12px] t-2 truncate">${esc(s.location)}</span>` : '';
-  return `<span class="inline-flex items-center gap-1.5 min-w-0 max-w-full" title="${attr(s.location)}">${flag}${text}</span>`;
+/**
+ * The location: its flag and its name (a code such as "DE" as the server
+ * reports it). Where space is short (the table, a card, a phone row) the
+ * flag stands alone and the name is kept for screen readers; the tooltip
+ * names the country ("德国 (DE)").
+ */
+export function locationHtml(s: Server): string {
+  if (!s.location) return '<span class="t-3">—</span>';
+  const flag = flagHtml(s.location);
+  return `<span class="loc${flag ? ' has-flag' : ''}" title="${attr(locationTitle(s.location, getLang() === 'zh' ? 'zh-CN' : 'en'))}">${flag}<span class="loc-text">${esc(s.location)}</span></span>`;
 }
 
-export function osHtml(s: Server, withText = false): string {
-  if (!s.osIcon && !s.os) return `<span class="t-3 text-[12px]">—</span>`;
-  // Every host gets a mark in the narrow OS column: its distribution's glyph,
-  // or a neutral monitor when neither the name nor the agent's icon is known.
-  const glyph = osGlyph(s.os, s.osIcon);
-  const ic = glyph ? remoteIconHtml(glyph, 'os-icon', s.os, 'monitor') : `<span class="os-icon">${icon('monitor', 16, 't-3')}</span>`;
-  const text = withText ? `<span class="text-[12px] t-2 truncate">${esc(s.os || '—')}</span>` : '';
-  return `<span class="inline-flex items-center gap-1.5 min-w-0" title="${attr(s.os)}">${ic}${text}</span>`;
+/**
+ * The system: its mark (a plain monitor when it is not a known one) and its
+ * name. As with the flag, the mark stands alone where space is short; the
+ * dialog's head names it.
+ */
+export function osHtml(s: Server): string {
+  if (!s.osIcon && !s.os) return '<span class="t-3">—</span>';
+  return `<span class="os" title="${attr(s.os)}">${osMarkHtml(s.os, s.osIcon)}<span class="os-text">${esc(s.os || '—')}</span></span>`;
 }
 
-// Everything the narrow-screen meta line depends on, so a patch rewrites it
+// Everything the phone row's meta line depends on, so a patch rewrites it
 // only when something it shows has changed (the offline duration included).
 function metaKey(s: Server): string {
   const zh = getLang() === 'zh';
@@ -78,22 +91,28 @@ function metaKey(s: Server): string {
 }
 
 function metaHtml(s: Server): string {
-  // Narrow-screen meta line: only the facts the host has reported, so a
+  // The phone row's meta line: only the facts the host has reported, so a
   // system that never connected does not show a row of dashes.
   const zh = getLang() === 'zh';
   const when = !s.reported ? '' : s.online ? uptimeLong(s.uptime, zh) : uptimeState(s, zh).text;
-  // One line on every card: a long OS name gives way first (see .meta-os).
+  // One line on every row, in the table's order: the flag, the system's
+  // mark, then the uptime.
   const parts = [
-    s.os || s.osIcon ? `<span class="meta-os">${osHtml(s, true)}</span>` : '',
-    s.location ? `<span class="meta-loc">${locationHtml(s, true)}</span>` : '',
-    when ? `<span>${esc(when)}</span>` : '',
+    s.location ? `<span class="meta-loc">${locationHtml(s)}</span>` : '',
+    s.os || s.osIcon ? `<span class="meta-os">${osHtml(s)}</span>` : '',
+    when ? `<span class="meta-up">${esc(when)}</span>` : '',
   ];
   return parts.filter(Boolean).join('');
 }
 
-/** What the row's button says: the name and whether the host is online. */
+function statusOf(s: Server): { dot: string; label: string } {
+  if (!s.reported) return { dot: 'dot-wait', label: t('dash.status.pending') };
+  return s.online ? { dot: 'dot-online', label: t('common.online') } : { dot: 'dot-offline', label: t('common.offline') };
+}
+
+/** What the row's button says: the name and the host's state. */
 function openLabel(s: Server): string {
-  return `${s.name} · ${s.online ? t('common.online') : t('common.offline')}`;
+  return `${s.name} · ${statusOf(s).label}`;
 }
 
 /**
@@ -104,25 +123,25 @@ function openLabel(s: Server): string {
  */
 export function renderRow(s: Server, _opts: { showTags: boolean }): string {
   const zh = getLang() === 'zh';
-  const statusLabel = s.online ? t('common.online') : t('common.offline');
+  const st = statusOf(s);
   const up = uptimeState(s, zh);
   return `
-<div class="srv-row ${s.online ? '' : 'is-offline'}" role="listitem" data-id="${attr(s.id)}">
-  <div class="c-name flex items-center gap-2.5 min-w-0">
-    <span class="dot ${s.online ? 'dot-online' : 'dot-offline'}" data-f="dot" title="${attr(statusLabel)}"></span>
+<div class="srv-row${s.online ? '' : ' is-offline'}" role="listitem" data-id="${attr(s.id)}">
+  <div class="c-name">
+    <span class="dot ${st.dot}" data-f="dot" title="${attr(st.label)}"></span>
     <button type="button" class="srv-open" data-f="open" aria-label="${attr(openLabel(s))}"><span class="srv-name" data-f="name" title="${attr(s.name)}">${esc(s.name)}</span></button>
     <button type="button" class="copy-btn icon-btn icon-btn-sm shrink-0" data-copy-name="${attr(s.name)}" title="${attr(t('dash.copyName'))}" aria-label="${attr(t('dash.copyName'))}">
       <span class="i-copy">${icon('copy', 12)}</span><span class="i-check" hidden>${icon('check', 12)}</span>
     </button>
   </div>
-  <div class="c-health" data-f="health">${healthPill(s)}</div>
-  <div class="c-uptime cell-num" data-f="uptime"${up.title ? ` title="${attr(up.title)}"` : ''}>${up.text ? esc(up.text) : '<span class="t-3">—</span>'}</div>
   <div class="c-loc" data-f="loc">${locationHtml(s)}</div>
+  <div class="c-os" data-f="os">${osHtml(s)}</div>
+  <div class="c-health">${label(t('dash.col.health'))}<span data-f="health">${healthPill(s)}</span></div>
   <div class="c-cpu">${meter('cpu', t('dash.col.cpu'), s.cpu, s)}</div>
   <div class="c-mem">${meter('mem', t('dash.col.memory'), s.memory, s)}</div>
   <div class="c-disk">${meter('disk', t('dash.col.disk'), s.disk, s)}</div>
-  <div class="c-net"><span class="m-label">${esc(t('dash.col.net'))}</span><div class="net cell-num" data-f="net">${netHtml(s)}</div></div>
-  <div class="c-os flex justify-center" data-f="os">${osHtml(s)}</div>
+  <div class="c-net">${label(t('dash.col.net'))}<div class="net cell-num" data-f="net">${netHtml(s)}</div></div>
+  <div class="c-uptime">${label(t('dash.col.uptime'))}<span class="cell-num" data-f="uptime"${up.title ? ` title="${attr(up.title)}"` : ''}>${up.text ? esc(up.text) : '<span class="t-3">—</span>'}</span></div>
   <div class="c-meta" data-f="meta" data-k="${attr(metaKey(s))}">${metaHtml(s)}</div>
 </div>`;
 }
@@ -140,8 +159,9 @@ export function patchRow(el: HTMLElement, s: Server, prev: Server | null, _opts:
     el.classList.toggle('is-offline', !s.online);
     const dot = q('dot');
     if (dot) {
-      dot.className = `dot ${s.online ? 'dot-online' : 'dot-offline'}`;
-      dot.title = s.online ? t('common.online') : t('common.offline');
+      const st = statusOf(s);
+      dot.className = `dot ${st.dot}`;
+      dot.title = st.label;
     }
   }
   if (changed('name')) {
@@ -179,15 +199,25 @@ export function patchRow(el: HTMLElement, s: Server, prev: Server | null, _opts:
     const l = q('loc');
     if (l) l.innerHTML = locationHtml(s);
   }
+  // As in Beszel, a bar moves in whole percents and eases only for a step of
+  // five points or more: the small moves of every second just change.
   const bar = (field: 'cpu' | 'mem' | 'disk', v: number) => {
     const val = q(`${field}-val`);
     const fill = q(`${field}-fill`);
     const txt = v.toFixed(1) + '%';
     if (val && val.textContent !== txt) val.textContent = txt;
     if (fill) {
-      fill.style.width = v.toFixed(1) + '%';
-      const cls = `meter-fill ${fillClass(v, s.online)}`;
-      if (fill.className !== cls) fill.className = cls;
+      const w = barWidth(v);
+      const was = parseFloat(fill.style.width) || 0;
+      if (w !== was) {
+        fill.classList.toggle('no-ease', Math.abs(w - was) < 5);
+        fill.style.width = w + '%';
+      }
+      const cls = fillClass(v, s.online);
+      if (!fill.classList.contains(cls)) {
+        fill.classList.remove('fill-ok', 'fill-mid', 'fill-high', 'fill-crit', 'fill-off');
+        fill.classList.add(cls);
+      }
     }
   };
   if (s.reported) {

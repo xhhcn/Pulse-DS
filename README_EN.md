@@ -1,7 +1,7 @@
 # Pulse-DS
 
-The dedicated-server edition of Pulse.  
-Keeps the Pulse backend and data format, adds full hardware collection with health evaluation, and presents it the way operators expect.
+The dedicated-server edition of Pulse, built for professional operations.  
+Keeps the Pulse backend and data format, adds full hardware collection with health evaluation, alert notifications and an event log, and presents it the way operators expect.
 
 ## In short
 
@@ -17,6 +17,14 @@ Keeps the Pulse backend and data format, adds full hardware collection with heal
 - The server classifies each host as OK / Warning / Critical with concrete issues: SMART failure, degraded RAID, uncorrectable ECC errors, link down, stopped fans, PSU failure, overheating, pending reboot and more
 - The public view is masked automatically: serials, kernel, BIOS, board and DIMM part numbers are admin-only
 - Proxmox VE / PBS hosts are measured as hosts: the OS shows as Proxmox, the ZFS ARC does not count as used memory, ZFS pools and LVM-thin pools count once each, zvols, Ceph mappings and LXC subvolumes are not the host's disks, bridges and guest interfaces do not double the traffic, and a degraded or resilvering ZFS pool shows in the health check; inside LXC or Docker the agent reports only the container's own figures
+
+## Alerts and operations
+
+- **Alerts**: down / recovered (with how long it was down and whether it rebooted meanwhile), reboots (told by the boot time, so a restarted agent or a network blip is not one) and hardware alerts (sent once an issue has lasted 2 minutes, and again when it clears). Channels: Telegram, WeCom, DingTalk, Feishu / Lark, Slack, Discord and a generic webhook (HMAC-SHA256 signed), set up under Settings → Alert settings in the admin console; every channel can send a test message first. Each channel has its own queue, so one that is down holds up no other; a notification a server restart cut short is sent late if it is under an hour old; a server that keeps rebooting is reported once in 10 minutes
+- **Event log**: every outage, recovery, reboot and hardware alert is kept in the admin console's Event log (the last 1000), with whether each notification arrived and why not
+- **Maintenance mute**: turn off "Send alerts" when editing a server; during maintenance its events are logged, not sent
+- **Hardware inventory**: "Export hardware inventory" downloads every server's chassis, system, CPU, DIMMs, disks (with serials), arrays, NICs and GPUs as a CSV that opens directly in Excel, for asset records, warranty and spares
+- **Trimmed for operations**: the glass look, custom CSS / JS and the special tags (`traffic:` / `speed:` live values, `spr:` and other gradient badges) are gone; tags are plain text again. The reasoning is in [DESIGN.md](DESIGN.md), section 0
 
 ## Quick install (server)
 
@@ -84,6 +92,8 @@ The client is push-only and opens no port by default. The installer also install
 - Binary: download the latest `pulse-server-standalone-*` over `/opt/pulse-ds/pulse-ds-server`; running the one-line installer again also works, keeps the data and adds a systemd sandbox to the service
 - Clients: self-update daily by default
 
+> v1.1.0 drops the frosted-glass look and custom CSS / JS (the old settings are ignored and cleared on the next save). `traffic:` / `speed:` tags are deleted; `spr:` / `spy:` / `spb:` prefixes are stripped and the text is kept. The three kinds of alert are on by default, but until a channel exists they only go to the event log.
+
 > A client installed with v1.0.14 or earlier gets only the new program from its self-update. Run its install command (copy it from the admin page) once more: on Linux the secret moves from the unit file to the root-only `/etc/pulse-ds-client.env`; on macOS smartctl is copied to `/opt/pulse-ds/bin`. The new agent will not run a Homebrew program that a non-root user can change while it runs as root, so without the reinstall a Mac's SMART data stays empty.
 
 ## Uninstall
@@ -147,8 +157,9 @@ Stop-ScheduledTask -TaskName 'PulseDSClient' -ErrorAction SilentlyContinue; Unre
 
 - **HTTPS**: hardware inventories, secrets and admin logins all travel over this link. Set `TLS_CERT` / `TLS_KEY` in `pulse-ds-server.service` to serve HTTPS directly, or terminate TLS at a reverse proxy.
 - **Public dashboards**: the public view is masked; if the dashboard is reachable by anyone, also enable privacy mode to hide IPs and locations.
-- **A backup is a key ring**: `metrics.db` holds the admin password hash and every secret. Treat it as the production database; `pulse-ds-backup` / `pulse-ds-migrate` take hot backups and migrate.
+- **A backup is a key ring**: `metrics.db` holds the admin password hash, every secret and the alert channels' tokens. Treat it as the production database; `pulse-ds-backup` / `pulse-ds-migrate` take hot backups and migrate.
 - **Reverse proxy / CDN**: set `TRUSTED_PROXIES` (comma-separated IPs or CIDRs), otherwise login rate limits and SSE caps count per proxy address.
+- **Alert egress**: the server sends notifications itself; if it cannot reach Telegram or another service directly, set `HTTPS_PROXY` in the server's environment. Times in messages are in the time zone of the browser the alert settings were last saved from, and messages carry no IP addresses.
 - **Docker**: `docker-compose.yaml` sets a 45 s graceful stop; do not shorten it.
 - **Health check**: `/healthz` answers 503 while agent data cannot be written to the database (a full or read-only disk), so Docker shows the container as unhealthy; the reason is in the server log.
 - **A damaged database**: the server renames it to `metrics.db.corrupt-<time>` and carries on with an empty one. Restoring a backup with `pulse-ds-restore` is best; to set a new admin password instead you need the one-time setup code from the server's start-up log (`journalctl -u pulse-ds-server` or `docker logs`), also kept in `setup-code.txt` in the data directory.

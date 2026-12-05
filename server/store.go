@@ -198,6 +198,11 @@ func NewStore(dbPath string) (*Store, error) {
 	} else if len(dropped) > 0 {
 		log.Printf("🧹 Dropped orphan buckets/keys from previous versions: %s", strings.Join(dropped, ", "))
 	}
+	if n, err := store.migrateLegacyTags(); err != nil {
+		log.Printf("⚠️  tag migration failed (non-fatal): %v", err)
+	} else if n > 0 {
+		log.Printf("🏷️  Tags of %d server(s) converted to plain tags (live-value and gradient tags are gone)", n)
+	}
 
 	if removed, err := store.cleanupOldTCPingResults(); err != nil {
 		log.Printf("⚠️  startup tcping cleanup failed (non-fatal): %v", err)
@@ -284,6 +289,84 @@ func (s *Store) dropOrphanBuckets() ([]string, error) {
 		return nil
 	})
 	return dropped, err
+}
+
+// legacyTagsMigratedKey marks the one-time conversion below as done.
+const legacyTagsMigratedKey = "tags_plain_v1"
+
+// plainTags converts Pulse's special tags to plain ones: the live-value tags
+// (traffic:in/out, speed:in/out), which repeated the network card's figures,
+// are dropped; a gradient tag (spr:/spy:/spb:VIP) keeps its text as a plain
+// tag. Duplicates and empty tags go too. It reports whether anything changed.
+func plainTags(tags []string) ([]string, bool) {
+	out := make([]string, 0, len(tags))
+	seen := map[string]bool{}
+	changed := false
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		low := strings.ToLower(t)
+		switch low {
+		case "traffic:in", "traffic:out", "speed:in", "speed:out":
+			changed = true
+			continue
+		}
+		if len(low) > 4 && low[3] == ':' && (strings.HasPrefix(low, "spr") || strings.HasPrefix(low, "spy") || strings.HasPrefix(low, "spb")) {
+			t = strings.TrimSpace(t[4:])
+		}
+		if t == "" || seen[t] {
+			changed = true
+			continue
+		}
+		if t != raw {
+			changed = true
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out, changed
+}
+
+// migrateLegacyTags runs plainTags over every server once, in one
+// transaction, and returns how many servers changed. Later tags are kept as
+// typed: a tag is a plain label now.
+func (s *Store) migrateLegacyTags() (int, error) {
+	n := 0
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		cfg := tx.Bucket([]byte(configBucket))
+		systems := tx.Bucket([]byte(bucketName))
+		if cfg == nil || systems == nil || cfg.Get([]byte(legacyTagsMigratedKey)) != nil {
+			return nil
+		}
+		type update struct{ key, data []byte }
+		var updates []update
+		if err := systems.ForEach(func(k, v []byte) error {
+			var m SystemMetric
+			if json.Unmarshal(v, &m) != nil || len(m.Tags) == 0 {
+				return nil
+			}
+			tags, changed := plainTags(m.Tags)
+			if !changed {
+				return nil
+			}
+			m.Tags = tags
+			b, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			updates = append(updates, update{append([]byte(nil), k...), b})
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, u := range updates {
+			if err := systems.Put(u.key, u.data); err != nil {
+				return err
+			}
+		}
+		n = len(updates)
+		return cfg.Put([]byte(legacyTagsMigratedKey), []byte("1"))
+	})
+	return n, err
 }
 
 // liveDataBytes estimates how many bytes the bbolt file would occupy if it
@@ -586,6 +669,7 @@ func mergeAdminOwned(dst *SystemMetric, current *SystemMetric) {
 	dst.Secret = current.Secret
 	dst.HideOnHome = current.HideOnHome
 	dst.HideTCPing = current.HideTCPing
+	dst.MuteAlerts = current.MuteAlerts
 	for target, cur := range current.TCPingData {
 		if mine, ok := dst.TCPingData[target]; !ok || cur.Timestamp.After(mine.Timestamp) {
 			if dst.TCPingData == nil {
@@ -1525,15 +1609,15 @@ func GenerateAuthToken() (string, error) {
 	return base64.URLEncoding.EncodeToString(b), nil
 }
 
-// NavbarConfig represents the navbar configuration
+// NavbarConfig represents the navbar configuration. Pulse's custom CSS /
+// JavaScript and its frosted-glass look are gone from Pulse-DS (a console for
+// operating servers, not a showcase page): values an older version stored
+// are ignored when read and dropped at the next save.
 type NavbarConfig struct {
 	Text         string `json:"text"`          // Custom text for navbar (default: "Pulse-DS")
 	Logo         string `json:"logo"`          // Custom logo URL or SVG (default: built-in SVG)
 	SharedSecret string `json:"shared_secret"` // Shared secret for all clients
-	CustomCSS    string `json:"custom_css"`    // Custom CSS styles for all pages
-	CustomJS     string `json:"custom_js"`     // Custom JavaScript for all pages
 	ShowTraffic  bool   `json:"show_traffic"`  // Show real-time and total traffic in detail dropdown
-	ShowGlass    bool   `json:"show_glass"`    // Enable glassmorphism (frosted glass) visual effect
 	HideTags     bool   `json:"hide_tags"`     // Hotaru-compatible: hide tag row on homepage
 	HideCards    bool   `json:"hide_cards"`    // Hotaru-compatible: hide homepage card grid
 }

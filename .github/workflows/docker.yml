@@ -134,7 +134,7 @@ jobs:
             client/install.sh
           body: |
             ## Pulse-DS v${{ steps.version.outputs.version }}
-            Dedicated-server monitoring: hardware inventory (processor, DIMMs, disks with SMART, RAID, NICs, GPUs, sensors, BMC/IPMI), server-side health evaluation, live metrics and TCPing. Setup and security notes are in the README.
+            Dedicated-server monitoring for operators: hardware inventory (processor, DIMMs, disks with SMART, RAID, NICs, GPUs, sensors, BMC/IPMI) with server-side health evaluation, alerts for outages, reboots and hardware faults (Telegram, WeCom, DingTalk, Feishu, Slack, Discord, signed webhooks) with an event log, live metrics and TCPing. Setup, upgrade and security notes are in the README.
             Defaults are chosen so Pulse-DS can share a host with Pulse: port 8018, `/opt/pulse-ds`, services `pulse-ds-server` and `pulse-ds-client`.
             ### Docker Images
             - `xhh1128/pulse-ds:${{ steps.version.outputs.version }}`

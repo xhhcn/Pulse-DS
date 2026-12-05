@@ -161,7 +161,7 @@ const maxPendingTCPingResults = 500
 
 // agentVersion is the release this agent was built for. The dashboard shows
 // it on the hardware tab, so it is bumped together with every release tag.
-const agentVersion = "1.0.15"
+const agentVersion = "1.1.0"
 
 // maxResponseBodyBytes caps how much of any HTTP response from the server (or
 // from the public-IP detection services) the agent is willing to read. A
