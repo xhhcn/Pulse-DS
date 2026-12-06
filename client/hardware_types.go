@@ -19,6 +19,10 @@ type HardwareInfo struct {
 	Network     []NetInterface   `json:"network,omitempty"`
 	GPUs        []GPUInfo        `json:"gpus,omitempty"`
 	System      *SystemHardware  `json:"system,omitempty"`
+	// Hardware RAID controllers (agents 1.1.2+): their volumes are in Disks
+	// with the type "raid", and the physical disks read through them with
+	// their Via.
+	Controllers []RAIDController `json:"controllers,omitempty"`
 }
 
 type CPUHardware struct {
@@ -68,7 +72,7 @@ type DiskHardware struct {
 	Firmware      string   `json:"firmware,omitempty"`
 	Type          string   `json:"type,omitempty"`
 	SizeBytes     uint64   `json:"size_bytes,omitempty"`
-	SMARTStatus   string   `json:"smart_status,omitempty"`
+	SMARTStatus   string   `json:"smart_status,omitempty"` // passed, failed; no-answer behind a RAID controller (noAnswer)
 	TempC         *float64 `json:"temp_c,omitempty"`
 	PowerOnHours  *int64   `json:"power_on_hours,omitempty"`
 	Reallocated   *int64   `json:"reallocated,omitempty"`
@@ -77,11 +81,34 @@ type DiskHardware struct {
 	SpareAvailPct *float64 `json:"spare_avail_pct,omitempty"`
 	MediaErrors   *int64   `json:"media_errors,omitempty"`
 	WrittenBytes  uint64   `json:"written_bytes,omitempty"`
-	ReadMBps      float64  `json:"read_mb_s"`
-	WriteMBps     float64  `json:"write_mb_s"`
-	ReadIOPS      float64  `json:"read_iops"`
-	WriteIOPS     float64  `json:"write_iops"`
-	UtilPct       float64  `json:"util_pct"`
+	// A physical disk behind a hardware RAID controller: the controller's
+	// path it is read through ("/dev/bus/6"; the disk itself is
+	// "megaraid,8"). It has no IO counters of its own: its volume has.
+	Via       string  `json:"via,omitempty"`
+	ReadMBps  float64 `json:"read_mb_s"`
+	WriteMBps float64 `json:"write_mb_s"`
+	ReadIOPS  float64 `json:"read_iops"`
+	WriteIOPS float64 `json:"write_iops"`
+	UtilPct   float64 `json:"util_pct"`
+}
+
+// RAIDController is a hardware RAID controller the kernel drives.
+type RAIDController struct {
+	Name   string `json:"name"`   // "PERC H730P Mini", "MegaRAID SAS 9361-8i"
+	Driver string `json:"driver"` // megaraid_sas, hpsa, smartpqi
+	// What its disks' Via says ("/dev/bus/6"), where they can be read.
+	Path string `json:"path,omitempty"`
+	// Its logical volumes as the system sees them (sda, sdb).
+	Volumes []string `json:"volumes,omitempty"`
+	// Reading the disks behind it: "ok", "direct" (it passes them to the
+	// system as they are, JBOD, and they are read directly), "off"
+	// (RAID_PASSTHROUGH=off), "no-smartctl", "old-smartctl" (no JSON before
+	// smartmontools 7.0), "timeout" (it stopped answering: left alone for a
+	// while), "error" (it listed none of the disks it had: they are kept as
+	// last read), "no-answer" (no round answered for an hour: its disks'
+	// readings are not current), "unsupported" (smartctl cannot list the
+	// disks of this kind of controller); "" until the first read.
+	Passthrough string `json:"passthrough,omitempty"`
 }
 
 type FilesystemInfo struct {

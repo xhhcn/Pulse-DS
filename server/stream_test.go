@@ -338,3 +338,76 @@ func TestListMetricsHardwareViewKeepsListRules(t *testing.T) {
 		t.Fatalf("privacy mode, share token: %d %s", code, body)
 	}
 }
+
+func TestPublicOSName(t *testing.T) {
+	for in, want := range map[string]string{
+		"Debian":                               "Debian", // an agent before 1.1.2
+		"Debian 12":                            "Debian",
+		"Ubuntu 24.04":                         "Ubuntu",
+		"Rocky Linux 9.5":                      "Rocky Linux",
+		"Proxmox VE 8.3.0":                     "Proxmox VE",
+		"Proxmox Backup Server 3.3.2":          "Proxmox Backup Server",
+		"Windows Server 2022 Datacenter":       "Windows Server",
+		"Windows 11 Pro":                       "Windows",
+		"Windows 10 Enterprise LTSC 2021":      "Windows",
+		"macOS Sequoia 15.7.4":                 "macOS",
+		"macOS 26.1":                           "macOS",
+		"Pop!_OS 22.04":                        "Pop!_OS",
+		"Arch Linux":                           "Arch Linux",
+		"Void Linux":                           "Void Linux",
+		"Freebsd":                              "Freebsd",
+		"CentOS Linux release 7.9.2009 (Core)": "CentOS Linux",
+		"Debian GNU/Linux 12 (bookworm)":       "Debian GNU/Linux",
+		"Alpine Linux v3.20":                   "Alpine Linux",
+		"Ubuntu  (24.04)":                      "Ubuntu",
+		"":                                     "",
+	} {
+		if got := publicOSName(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The release an agent reports with the OS name is the admin's, like the
+// kernel version: the public list and the public stream carry the name alone.
+func TestPublicViewsCarryNoOSRelease(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.Upsert(SystemMetric{ID: "d", Name: "d", OS: "Debian 11", OSIcon: "debian", UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := buildMetricsSnapshot(store, nil, false)
+	adm, _ := buildMetricsSnapshot(store, nil, true)
+	if pub[0].OS != "Debian" || adm[0].OS != "Debian 11" {
+		t.Fatalf("snapshot: public %q, admin %q", pub[0].OS, adm[0].OS)
+	}
+
+	broker := NewSSEBroker()
+	pubSub, err := broker.Subscribe(SSEViewPublic, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admSub, err := broker.Subscribe(SSEViewAdmin, "192.0.2.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	broadcastMetricsSnapshot(store, nil, broker)
+	for _, c := range []struct {
+		sub          *sseSubscriber
+		want, banned string
+	}{
+		{pubSub, `"os":"Debian"`, "Debian 11"},
+		{admSub, `"os":"Debian 11"`, ""},
+	} {
+		select {
+		case f := <-c.sub.ch:
+			if !strings.Contains(f, c.want) || (c.banned != "" && strings.Contains(f, c.banned)) {
+				t.Fatalf("%v frame: %s", c.sub.view, f)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%v: no frame", c.sub.view)
+		}
+	}
+	if got, _ := store.Get("d"); got.OS != "Debian 11" {
+		t.Fatalf("the stored name changed: %q", got.OS)
+	}
+}

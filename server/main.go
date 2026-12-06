@@ -1778,6 +1778,52 @@ func sseStillAuthorised(store *Store, isAdmin bool, sessionToken, shareToken str
 		!cfg.TokenExpires.IsZero() && time.Now().Before(cfg.TokenExpires)
 }
 
+// maskForPublic clears what anonymous and share-token viewers are not given:
+// the addresses, the agent secret, the alert mute and the OS release. Both
+// public paths (the snapshot and the stream) go through it, so they cannot
+// drift apart. The hardware inventory is masked apart, where it is sent.
+func maskForPublic(m *SystemMetric) {
+	m.IPv4 = ""
+	m.IPv6 = ""
+	m.Secret = ""
+	m.MuteAlerts = false
+	m.OS = publicOSName(m.OS)
+}
+
+// publicOSName is the OS name without its release: "Debian" for "Debian 12",
+// "Windows Server" for "Windows Server 2022 Datacenter", "Proxmox VE" for
+// "Proxmox VE 8.3.0". The release, like the kernel and BIOS versions, says
+// which advisories apply and whether a host is past its support, so only the
+// admin sees it. Everything from the first word that starts with a digit (or
+// "v" and one) goes; a macOS name carries its codename before the version
+// ("macOS Sequoia 15.7.4"), and the codename names the release too.
+func publicOSName(name string) string {
+	if len(name) >= 5 && strings.EqualFold(name[:5], "macos") {
+		return "macOS"
+	}
+	words := strings.Fields(name)
+	for i, w := range words {
+		w = strings.TrimLeft(w, "([")
+		if len(w) > 1 && (w[0] == 'v' || w[0] == 'V') {
+			w = w[1:]
+		}
+		if w != "" && w[0] >= '0' && w[0] <= '9' {
+			words = words[:i]
+			break
+		}
+	}
+	// "CentOS Linux release 7.9.2009", "… version 7"
+	for len(words) > 0 {
+		switch strings.ToLower(words[len(words)-1]) {
+		case "release", "version", "-":
+			words = words[:len(words)-1]
+			continue
+		}
+		break
+	}
+	return strings.Join(words, " ")
+}
+
 // buildMetricsSnapshot assembles the same enriched metrics list that
 // GET /api/metrics returns. It is used both by the HTTP handler and by the
 // SSE broadcaster so that the two surfaces can never drift apart.
@@ -1844,10 +1890,7 @@ func buildMetricsSnapshot(store *Store, registry *ClientRegistry, authenticated 
 
 		// SECURITY: Mask privileged fields for unauthenticated callers.
 		if !authenticated {
-			metrics[i].IPv4 = ""
-			metrics[i].IPv6 = ""
-			metrics[i].Secret = ""
-			metrics[i].MuteAlerts = false
+			maskForPublic(&metrics[i])
 			metrics[i].Hardware = maskHardwareForPublic(metrics[i].Hardware)
 		}
 	}
@@ -1858,8 +1901,8 @@ func buildMetricsSnapshot(store *Store, registry *ClientRegistry, authenticated 
 // broadcastMetricsSnapshot fans out the authoritative latest state of the
 // system list to every SSE subscriber. Two distinct payloads are prepared:
 //
-//   - A "public" payload with IPv4 / IPv6 stripped, delivered to anonymous
-//     and share-token subscribers.
+//   - A "public" payload with the addresses and the OS release stripped
+//     (maskForPublic), delivered to anonymous and share-token subscribers.
 //   - An "admin" payload with the addresses kept, delivered to authenticated
 //     admin subscribers.
 //
@@ -1875,11 +1918,11 @@ func broadcastMetricsSnapshot(store *Store, registry *ClientRegistry, broker *SS
 
 	// Build the authoritative (admin-view) snapshot exactly once. The
 	// public-view payload is derived from it by shallow-cloning the slice and
-	// masking IPv4 / IPv6 / Secret on each entry — this avoids a second
+	// masking each entry (maskForPublic) — this avoids a second
 	// store.List (full db.View + JSON unmarshal + sort) and a second
 	// registry.GetAll that used to run every 3 s. Shallow copy is safe
 	// because:
-	//   * IPv4 / IPv6 / Secret are plain strings (value copy)
+	//   * the masked fields are plain strings and a bool (value copy)
 	//   * TCPingData (map) and Tags (slice) are NOT mutated here; they are
 	//     read-only for the marshaller, and we never touch them.
 	builtAt := time.Now()
@@ -1895,14 +1938,11 @@ func broadcastMetricsSnapshot(store *Store, registry *ClientRegistry, broker *SS
 	}
 
 	// Frames carry no hardware inventory (see streamMetric), so the public
-	// copy only needs the addresses removed.
+	// copy only needs the scalar fields masked.
 	publicMetrics := make([]SystemMetric, len(adminMetrics))
 	copy(publicMetrics, adminMetrics)
 	for i := range publicMetrics {
-		publicMetrics[i].IPv4 = ""
-		publicMetrics[i].IPv6 = ""
-		publicMetrics[i].Secret = ""
-		publicMetrics[i].MuteAlerts = false
+		maskForPublic(&publicMetrics[i])
 	}
 
 	// "view" tells the subscriber which masking it received. The admin

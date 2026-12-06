@@ -21,3 +21,69 @@ func TestCacheText(t *testing.T) {
 		}
 	}
 }
+
+func TestInventoryRAIDControllers(t *testing.T) {
+	hot := 61.0
+	hw := &HardwareInfo{
+		Disks: []DiskHardware{
+			{Device: "sda", Model: "PERC H730P Mini", Type: "raid", SizeBytes: 4e12},
+			{Device: "megaraid,0", Via: "/dev/bus/6", Model: "SEAGATE ST4000NM0295", Serial: "ZC1A2B3C", Type: "hdd", SizeBytes: 4e12, SMARTStatus: "passed", TempC: &hot},
+			{Device: "megaraid,1", Via: "/dev/bus/6", Type: "ssd"},
+			{Device: "sdc", Model: "LOGICAL VOLUME", Type: "raid"},
+		},
+		Controllers: []RAIDController{
+			{Name: "Smart Array P440ar", Driver: "hpsa", Volumes: []string{"sdc"}, Passthrough: "unsupported"},
+			{Name: "PERC H730P Mini", Driver: "megaraid_sas", Path: "/dev/bus/6", Volumes: []string{"sda"}, Passthrough: "ok"},
+		},
+	}
+	rows := inventoryRows(SystemMetric{Hardware: hw}, true)
+	find := func(cat, item string) invRow {
+		for _, r := range rows {
+			if r.cat == cat && r.item == item {
+				return r
+			}
+		}
+		t.Fatalf("no %s row %q in %+v", cat, item, rows)
+		return invRow{}
+	}
+	if r := find("磁盘", "sda"); r.spec != "4 TB · RAID 卷" {
+		t.Errorf("volume: %+v", r)
+	}
+	if r := find("磁盘", "megaraid,0"); r.serial != "ZC1A2B3C" || r.spec != "4 TB · HDD · 经 PERC H730P Mini" || r.status != "S.M.A.R.T. 通过" {
+		t.Errorf("disk behind the controller: %+v", r)
+	}
+	if r := find("RAID 卡", "/dev/bus/6"); r.model != "PERC H730P Mini" || r.spec != "megaraid_sas · 卷 sda · 2 块物理盘" || r.status != "物理盘经控制器读取" {
+		t.Errorf("PERC: %+v", r)
+	}
+	if r := find("RAID 卡", "hpsa"); r.model != "Smart Array P440ar" || r.spec != "卷 sdc" || r.status != "不读取此类控制器的物理盘" {
+		t.Errorf("Smart Array: %+v", r)
+	}
+	en := inventoryRows(SystemMetric{Hardware: hw}, false)
+	for _, r := range en {
+		if r.item == "/dev/bus/6" && (r.cat != "RAID controller" || r.spec != "megaraid_sas · volumes sda · 2 physical disks") {
+			t.Errorf("English: %+v", r)
+		}
+	}
+
+	// A disk that stopped answering, a controller quiet for an hour, and
+	// one whose disks the system reads itself (JBOD).
+	hw.Disks[1].SMARTStatus = "no-answer"
+	hw.Controllers[1].Passthrough = "no-answer"
+	rows = inventoryRows(SystemMetric{Hardware: hw}, true)
+	if r := find("磁盘", "megaraid,0"); r.status != "S.M.A.R.T. 无应答" {
+		t.Errorf("disk not answering: %+v", r)
+	}
+	if r := find("RAID 卡", "/dev/bus/6"); r.status != "超过 1 小时未读到物理盘" {
+		t.Errorf("quiet controller: %+v", r)
+	}
+	hw.Controllers[1].Passthrough = "direct"
+	rows = inventoryRows(SystemMetric{Hardware: hw}, true)
+	if r := find("RAID 卡", "/dev/bus/6"); r.status != "JBOD 直通，物理盘由系统直接读取" {
+		t.Errorf("JBOD controller: %+v", r)
+	}
+	for _, st := range []string{"ok", "direct", "no-answer", "off", "no-smartctl", "old-smartctl", "timeout", "error", "unsupported"} {
+		if passthroughText(st, true) == "" || passthroughText(st, false) == "" {
+			t.Errorf("no text for %q", st)
+		}
+	}
+}

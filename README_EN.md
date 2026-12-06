@@ -13,9 +13,9 @@ Keeps the Pulse backend and data format, adds full hardware collection with heal
 
 ## What is collected
 
-- Processor, memory (per DIMM, ECC), disks (SMART, temperature, life, bad sectors), filesystems, RAID, NIC links, GPUs, sensors, BMC/IPMI, board and BIOS
+- Processor, memory (per DIMM, ECC), disks (SMART, temperature, life, bad sectors; the disks behind a MegaRAID / Dell PERC card read through the controller), filesystems, RAID, NIC links, GPUs, sensors, BMC/IPMI, board and BIOS
 - The server classifies each host as OK / Warning / Critical with concrete issues: SMART failure, degraded RAID, uncorrectable ECC errors, link down, stopped fans, PSU failure, overheating, pending reboot and more
-- The public view is masked automatically: serials, kernel, BIOS, board and DIMM part numbers are admin-only
+- The public view is masked automatically: serials, OS release and kernel version, BIOS, board and DIMM part numbers are admin-only
 - Proxmox VE / PBS hosts are measured as hosts: the OS shows as Proxmox, the ZFS ARC does not count as used memory, ZFS pools and LVM-thin pools count once each, zvols, Ceph mappings and LXC subvolumes are not the host's disks, bridges and guest interfaces do not double the traffic, and a degraded or resilvering ZFS pool shows in the health check; inside LXC or Docker the agent reports only the container's own figures
 
 ## Alerts and operations
@@ -133,6 +133,7 @@ sudo rm -f /opt/pulse-ds/probe-client /opt/pulse-ds/update.sh /etc/pulse-ds-clie
   /etc/systemd/system/pulse-ds-client.service \
   /etc/systemd/system/pulse-ds-client-update.service \
   /etc/systemd/system/pulse-ds-client-update.timer && \
+sudo rm -rf /etc/systemd/system/pulse-ds-client.service.d && \
 sudo systemctl daemon-reload
 ```
 
@@ -160,6 +161,11 @@ Stop-ScheduledTask -TaskName 'PulseDSClient' -ErrorAction SilentlyContinue; Unre
 - **A backup is a key ring**: `metrics.db` holds the admin password hash, every secret and the alert channels' tokens. Treat it as the production database; `pulse-ds-backup` / `pulse-ds-migrate` take hot backups and migrate.
 - **Reverse proxy / CDN**: set `TRUSTED_PROXIES` (comma-separated IPs or CIDRs), otherwise login rate limits and SSE caps count per proxy address.
 - **Alert egress**: the server sends notifications itself; if it cannot reach Telegram or another service directly, set `HTTPS_PROXY` in the server's environment. Times in messages are in the time zone of the browser the alert settings were last saved from, and messages carry no IP addresses.
+- **Hardware RAID cards**: the agent reads the S.M.A.R.T. data of the disks behind a MegaRAID / Dell PERC card through the controller, one disk at a time (the same read-only flags as a directly attached disk, each disk every 15 minutes; a controller that times out is left alone for 30 minutes). A SATA disk behind the card cannot be asked first whether it is asleep (the card does not pass the answer back; smartd has the same limit), so a hot spare the card has spun down is spun up by the read. The array's own state (degraded, rebuilding) still needs storcli / perccli; behind HPE Smart Array only the controller and its volumes are listed. To turn it off (in a systemd drop-in, which a reinstall of the agent keeps):
+
+  ```bash
+  sudo mkdir -p /etc/systemd/system/pulse-ds-client.service.d && printf '[Service]\nEnvironment=RAID_PASSTHROUGH=off\n' | sudo tee /etc/systemd/system/pulse-ds-client.service.d/raid.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart pulse-ds-client
+  ```
 - **Docker**: `docker-compose.yaml` sets a 45 s graceful stop; do not shorten it.
 - **Health check**: `/healthz` answers 503 while agent data cannot be written to the database (a full or read-only disk), so Docker shows the container as unhealthy; the reason is in the server log.
 - **A damaged database**: the server renames it to `metrics.db.corrupt-<time>` and carries on with an empty one. Restoring a backup with `pulse-ds-restore` is best; to set a new admin password instead you need the one-time setup code from the server's start-up log (`journalctl -u pulse-ds-server` or `docker logs`), also kept in `setup-code.txt` in the data directory.

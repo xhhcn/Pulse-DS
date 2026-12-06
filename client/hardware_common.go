@@ -132,6 +132,13 @@ func runCmd(name string, args ...string) ([]byte, bool) {
 // time has failed, whatever it printed until then: that is only part of
 // the picture (the first half of a BMC's sensor list).
 func runCmdFor(timeout time.Duration, name string, args ...string) ([]byte, bool) {
+	out, ok, _ := runCmdStatus(timeout, name, args...)
+	return out, ok
+}
+
+// runCmdStatus is runCmdFor that also says whether the command ran out of
+// time, which for a RAID controller means leaving it alone for a while.
+func runCmdStatus(timeout time.Duration, name string, args ...string) ([]byte, bool, bool) {
 	if _, err := exec.LookPath(name); err != nil {
 		// launchd's PATH holds only the system's directories. Look in the
 		// agent's own (install.sh keeps a root-owned copy of Homebrew's
@@ -157,7 +164,7 @@ func runCmdFor(timeout time.Duration, name string, args ...string) ([]byte, bool
 			if refused != "" {
 				logRefusedTool(name, refused)
 			}
-			return nil, false
+			return nil, false, false
 		}
 		name = found
 	}
@@ -169,14 +176,14 @@ func runCmdFor(timeout time.Duration, name string, args ...string) ([]byte, bool
 	cmd.WaitDelay = commandWaitDelay
 	out, err := cmd.Output()
 	if err != nil && ctx.Err() != nil {
-		return nil, false
+		return nil, false, true
 	}
 	// smartctl returns non-zero exit codes for informational bits while
 	// still printing a full report; keep the output whenever there is any.
 	if len(out) == 0 && err != nil {
-		return nil, false
+		return nil, false, false
 	}
-	return out, true
+	return out, true, false
 }
 
 var refusedTools sync.Map
@@ -210,7 +217,7 @@ func logHardwareSummary(hw *HardwareInfo) {
 	if hw.System != nil {
 		adapters = len(hw.System.DisplayAdapters)
 	}
-	log.Printf("🧩 hardware: cpu=%q dimms=%d disks=%d filesystems=%d nics=%d sensors=%d gpus=%d display-adapters=%d", cpu, dimms, len(hw.Disks), len(hw.Filesystems), len(hw.Network), len(hw.Sensors), len(hw.GPUs), adapters)
+	log.Printf("🧩 hardware: cpu=%q dimms=%d disks=%d filesystems=%d nics=%d sensors=%d gpus=%d display-adapters=%d raid-controllers=%d", cpu, dimms, len(hw.Disks), len(hw.Filesystems), len(hw.Network), len(hw.Sensors), len(hw.GPUs), adapters, len(hw.Controllers))
 }
 
 // collectNvidiaGPUs reads live counters through nvidia-smi (Linux and
@@ -281,6 +288,14 @@ func parseSmartctlJSON(out []byte, d *DiskHardware) bool {
 		SerialNumber    string `json:"serial_number"`
 		FirmwareVersion string `json:"firmware_version"` // ATA, NVMe
 		SCSIRevision    string `json:"scsi_revision"`    // SCSI / SAS
+		// A SAS drive names itself as vendor and product ("SEAGATE",
+		// "ST4000NM0295"); smartctl 7.2+ also joins them.
+		SCSIVendor    string `json:"scsi_vendor"`
+		SCSIProduct   string `json:"scsi_product"`
+		SCSIModelName string `json:"scsi_model_name"`
+		UserCapacity  *struct {
+			Bytes uint64 `json:"bytes"`
+		} `json:"user_capacity"`
 		// Revolutions per minute; 0 for a solid-state drive.
 		RotationRate *int `json:"rotation_rate"`
 		SmartStatus  *struct {
@@ -326,6 +341,16 @@ func parseSmartctlJSON(out []byte, d *DiskHardware) bool {
 		// lsblk without udev reads the SCSI inquiry, which cuts a SATA
 		// drive's model to 16 characters ("WDC WD40EFRX-68N").
 		d.Model = m
+	} else if d.Model == "" {
+		// A SAS drive behind a RAID controller has no lsblk entry to name it.
+		m := strings.Join(strings.Fields(r.SCSIModelName), " ")
+		if m == "" {
+			m = strings.Join(strings.Fields(r.SCSIVendor+" "+r.SCSIProduct), " ")
+		}
+		d.Model = m
+	}
+	if d.SizeBytes == 0 && r.UserCapacity != nil {
+		d.SizeBytes = r.UserCapacity.Bytes
 	}
 	if d.Serial == "" {
 		d.Serial = strings.TrimSpace(r.SerialNumber)
@@ -338,7 +363,7 @@ func parseSmartctlJSON(out []byte, d *DiskHardware) bool {
 	// The drive knows whether it spins; lsblk guesses from the kernel's
 	// rotational flag, which a RAID controller or a USB bridge often gets
 	// wrong (the disk's temperature limits depend on it).
-	if r.RotationRate != nil && (d.Type == "hdd" || d.Type == "ssd") {
+	if r.RotationRate != nil && (d.Type == "hdd" || d.Type == "ssd" || d.Type == "") {
 		if *r.RotationRate == 0 {
 			d.Type = "ssd"
 		} else if *r.RotationRate > 0 {

@@ -42,7 +42,7 @@ func collectHardware() *HardwareInfo {
 	hw.Network = collectNetInterfaces(now)
 	hw.System = collectSystemHardware(guest)
 	if !guest {
-		hw.Disks = collectDisks(now)
+		hw.Disks, hw.Controllers = collectDisks(now)
 		hw.RAID = parseMdstat(readFile("/proc/mdstat"))
 		hw.ZFS = collectZFS()
 		hw.Sensors = append(collectSensors(), collectIPMI(now)...)
@@ -272,17 +272,19 @@ func derefStr(p *string) string {
 	return strings.TrimSpace(*p)
 }
 
-func collectDisks(now time.Time) []DiskHardware {
+func collectDisks(now time.Time) ([]DiskHardware, []RAIDController) {
 	out, ok := runCmd("lsblk", "-J", "-b", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN")
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	var parsed struct {
 		Blockdevices []lsblkDevice `json:"blockdevices"`
 	}
 	if err := json.Unmarshal(out, &parsed); err != nil {
-		return nil
+		return nil, nil
 	}
+	hosts := raidHosts()
+	volumes := map[int][]string{}
 	stats := parseDiskstats(readFile("/proc/diskstats"))
 	elapsed := 0.0
 	if !hwPrevSample.IsZero() {
@@ -327,6 +329,18 @@ func collectDisks(now time.Time) []DiskHardware {
 			}
 			hwPrevDisk[name] = cur
 		}
+		// A RAID controller's logical volume has no S.M.A.R.T.: the disks
+		// behind it are read through the controller (raidDisks), and the
+		// volume is not sent smartctl at all.
+		if host, isVolume := raidVolumeHost(name, hosts); isVolume {
+			// Its "serial" is the volume's WWN, which an operator would take
+			// for a disk's: the disks' serials are read through the controller.
+			d.Type = "raid"
+			d.Serial = ""
+			volumes[host] = append(volumes[host], name)
+			disks = append(disks, d)
+			continue
+		}
 		cached, ok := hwSmartCache[name]
 		if ok && d.Serial != "" && cached.Serial != "" && d.Serial != cached.Serial {
 			ok = false // another drive under the same name: read it now
@@ -344,7 +358,7 @@ func collectDisks(now time.Time) []DiskHardware {
 		}
 		disks = append(disks, d)
 	}
-	return disks
+	return raidDisks(now, disks, hosts, volumes)
 }
 
 // virtualBlockPrefixes name block devices lsblk lists as disks that are not
@@ -748,8 +762,11 @@ var (
 // loadPCIIDs parses the pci.ids database shipped by pciutils (vendor lines,
 // tab-indented device lines; double-tab subsystem lines and the trailing
 // class table are skipped).
+// pciIDsPaths: where pciutils keeps pci.ids on the distributions we know.
+var pciIDsPaths = []string{"/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids", "/usr/share/pci.ids"}
+
 func loadPCIIDs() {
-	for _, p := range []string{"/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids", "/usr/share/pci.ids"} {
+	for _, p := range pciIDsPaths {
 		f, err := os.Open(p)
 		if err != nil {
 			continue

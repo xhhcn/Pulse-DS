@@ -13,9 +13,9 @@ Pulse 的独立服务器（Dedicated Server）发行版，面向专业运维。
 
 ## 采集内容
 
-- 处理器、内存（每根 DIMM、ECC）、磁盘（SMART、温度、寿命、坏扇区）、文件系统、RAID、网卡链路、GPU、传感器、BMC/IPMI、主板与 BIOS
+- 处理器、内存（每根 DIMM、ECC）、磁盘（SMART、温度、寿命、坏扇区；MegaRAID / Dell PERC 阵列卡后面的物理盘经控制器读取）、文件系统、RAID、网卡链路、GPU、传感器、BMC/IPMI、主板与 BIOS
 - 服务端按规则给出 正常 / 注意 / 严重 及具体问题：SMART 失败、RAID 降级、ECC 不可纠正错误、链路断开、风扇停转、电源故障、过温、待重启等
-- 公开页面自动脱敏：序列号、内核、BIOS、主板、内存条型号仅管理员可见
+- 公开页面自动脱敏：序列号、系统与内核版本、BIOS、主板、内存条型号仅管理员可见
 - Proxmox VE / PBS 宿主机按宿主机口径统计：系统名显示 Proxmox，ZFS ARC 不算已用内存，ZFS 池与 LVM-thin 按整池计容量，zvol、Ceph 映射与 LXC 子卷不算本机的盘，虚拟网桥与客户机网卡不重复计流量，ZFS 降级与重建进度进入健康判定；装在 LXC / Docker 里时只报容器自己的数据
 
 ## 告警与运维
@@ -133,6 +133,7 @@ sudo rm -f /opt/pulse-ds/probe-client /opt/pulse-ds/update.sh /etc/pulse-ds-clie
   /etc/systemd/system/pulse-ds-client.service \
   /etc/systemd/system/pulse-ds-client-update.service \
   /etc/systemd/system/pulse-ds-client-update.timer && \
+sudo rm -rf /etc/systemd/system/pulse-ds-client.service.d && \
 sudo systemctl daemon-reload
 ```
 
@@ -160,6 +161,11 @@ Stop-ScheduledTask -TaskName 'PulseDSClient' -ErrorAction SilentlyContinue; Unre
 - **备份即密钥**：`metrics.db` 含管理员密码哈希、所有 Secret 与告警渠道的令牌，按生产数据库对待；`pulse-ds-backup` / `pulse-ds-migrate` 可热备份与迁移。
 - **反向代理 / CDN**：设置 `TRUSTED_PROXIES`（逗号分隔的 IP 或 CIDR），否则登录限流与 SSE 上限按代理 IP 计数。
 - **告警出口**：通知由服务端直接发出；服务器访问不到 Telegram 等服务时，在服务端的环境里设置 `HTTPS_PROXY`。消息里的时间按保存告警设置时浏览器所在的时区书写，不含 IP 地址。
+- **硬件 RAID 卡**：MegaRAID / Dell PERC 后面的物理盘，探针经控制器逐块读取 S.M.A.R.T.（与直连盘相同的只读参数，每块 15 分钟一次，一次只读一块；控制器超时后 30 分钟内不再读取）。卡后面的 SATA 盘无法先查是否休眠（卡不回传这条命令的结果，smartd 也一样），卡若设置了让热备盘停转，读取会把它转起来。阵列本身的状态（降级、重建）仍请用 storcli / perccli 查看；HPE Smart Array 只列出控制器与逻辑卷。不需要时可关闭（写在 systemd 的 drop-in 里，重新安装探针也不会丢）：
+
+  ```bash
+  sudo mkdir -p /etc/systemd/system/pulse-ds-client.service.d && printf '[Service]\nEnvironment=RAID_PASSTHROUGH=off\n' | sudo tee /etc/systemd/system/pulse-ds-client.service.d/raid.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart pulse-ds-client
+  ```
 - **Docker**：`docker-compose.yaml` 已设置 45 秒优雅停止，请勿缩短。
 - **健康检查**：`/healthz` 在探针数据写不进数据库（磁盘满、只读）时返回 503，Docker 会显示 unhealthy，原因写在服务端日志里。
 - **数据库损坏**：服务端会把损坏的库改名为 `metrics.db.corrupt-<时间>`，用空库继续运行。这时最好用 `pulse-ds-restore` 恢复备份；若要直接重新设置管理员密码，需要一次性设置码，它写在服务端启动日志里（`journalctl -u pulse-ds-server` 或 `docker logs`），也保存在数据目录的 `setup-code.txt`。

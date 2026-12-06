@@ -11,7 +11,7 @@ import { menuButton } from '../core/menu';
 import { beat } from '../core/nav';
 import { OPTIONAL_COLS, type OptionalCol } from './columns';
 import { DetailDialog, idFromHash } from './detail';
-import { renderRow, patchRow } from './row';
+import { osRelease, renderRow, patchRow } from './row';
 import { SORT_FIELDS, firstDir, matchesFilter, matchesQuery, normalize, rememberHardware, sortServers, type FilterKey, type Server, type SortField } from './state';
 import { getTCPingConfig, invalidateTCPingConfig } from './tcping';
 
@@ -215,6 +215,10 @@ function paint(): void {
   computeView();
   renderStats();
   syncFilterMenu();
+  // No release to show (the public view never carries one, nor do agents
+  // before 1.1.2): the system column keeps to its mark. The whole list
+  // decides, so a filter never moves the columns.
+  document.getElementById('monitor-root')?.classList.toggle('no-os-rel', !state.all.some((s) => osRelease(s.os)));
   const opts = { showTags: state.showTags };
 
   if (state.all.length === 0) {

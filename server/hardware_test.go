@@ -220,6 +220,11 @@ func TestBoundHardwareTrimsListsAndRejectsOversizedSnapshots(t *testing.T) {
 	if len(big.Sensors) != maxHWSensors || len(big.Disks) != maxHWDisks || len(big.Load) != 3 {
 		t.Fatalf("lists not trimmed: sensors=%d disks=%d load=%d", len(big.Sensors), len(big.Disks), len(big.Load))
 	}
+	ctrls := &HardwareInfo{Controllers: make([]RAIDController, 500)}
+	ctrls.Controllers[0].Volumes = make([]string, 5000)
+	if !boundHardware(ctrls) || len(ctrls.Controllers) != maxHWControllers || len(ctrls.Controllers[0].Volumes) != maxHWVolumes {
+		t.Fatalf("controllers not trimmed: %d, volumes %d", len(ctrls.Controllers), len(ctrls.Controllers[0].Volumes))
+	}
 	// Giant strings survive list trimming, so the size ceiling has to catch them.
 	huge := &HardwareInfo{System: &SystemHardware{Product: strings.Repeat("x", maxHardwareBytes)}}
 	if boundHardware(huge) {
@@ -532,5 +537,74 @@ func TestSSDWearPastRatedEndurance(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(r.IssuesEN, "\n"), "sdc: SSD past its rated endurance (120% used)") {
 		t.Fatalf("%v", r.IssuesEN)
+	}
+}
+
+// Agents 1.1.2+ read the disks behind a MegaRAID / PERC card. A disk that
+// stops answering is a warning on its own S.M.A.R.T. reading; a controller
+// that has answered nothing for an hour is one warning for itself, not one per
+// disk behind it; a verdict of failed stands whatever the controller does;
+// "direct" (JBOD, the system reads the disks) is no issue.
+func TestRAIDPassthroughVerdicts(t *testing.T) {
+	now := time.Now()
+	ctl := func(path, pt string) RAIDController {
+		return RAIDController{Name: "PERC H730P Mini", Driver: "megaraid_sas", Path: path, Passthrough: pt}
+	}
+	disk := func(dev, via, smart string) DiskHardware {
+		return DiskHardware{Device: dev, Via: via, Model: "ST4000NM0035", Type: "hdd", SMARTStatus: smart}
+	}
+
+	hw := &HardwareInfo{CollectedAt: now,
+		Controllers: []RAIDController{ctl("/dev/bus/0", "ok")},
+		Disks:       []DiskHardware{disk("megaraid,0", "/dev/bus/0", "passed"), disk("megaraid,1", "/dev/bus/0", "no-answer")},
+	}
+	r := evaluateHealth(hw, now)
+	if r.Level != HealthWarn || len(r.Issues) != 1 || r.Marks["disks/1/smart"] != "warn" || len(r.Marks) != 1 {
+		t.Fatalf("one disk not answering: %s %v %v", r.Level, r.Issues, r.Marks)
+	}
+	if r.Issues[0] != "megaraid,1 (ST4000NM0035): 经控制器读取 S.M.A.R.T. 无应答" || r.IssuesEN[0] != "megaraid,1 (ST4000NM0035): no S.M.A.R.T. answer through the controller" || r.Keys[0] != "disk:/dev/bus/0:megaraid,1:no-answer" {
+		t.Fatalf("issue %q / %q, key %q", r.Issues[0], r.IssuesEN[0], r.Keys[0])
+	}
+
+	// Two controllers: the disk's name says which one it is behind.
+	hw.Controllers = append(hw.Controllers, ctl("/dev/bus/6", "ok"))
+	hw.Disks = append(hw.Disks, disk("megaraid,1", "/dev/bus/6", "passed"))
+	if r := evaluateHealth(hw, now); len(r.Issues) != 1 || !strings.HasPrefix(r.Issues[0], "megaraid,1 · /dev/bus/0 (ST4000NM0035): ") {
+		t.Fatalf("two controllers: %v", r.Issues)
+	}
+
+	// The first controller goes quiet for an hour: one warning for it, the
+	// disk behind it raises nothing of its own, a failed one behind it still
+	// does, and the second controller's disks are judged as before.
+	hw.Controllers[0].Passthrough = "no-answer"
+	hw.Disks[0].SMARTStatus = "failed"
+	hw.Disks[1].SMARTStatus = "no-answer"
+	hw.Disks[2].SMARTStatus = "no-answer"
+	r = evaluateHealth(hw, now)
+	want := map[string]string{"disks/0/smart": "crit", "controllers/0/passthrough": "warn", "disks/2/smart": "warn"}
+	if r.Level != HealthCritical || len(r.Issues) != 3 || r.Critical != 1 || len(r.Marks) != len(want) {
+		t.Fatalf("quiet controller: %s %v %v", r.Level, r.Issues, r.Marks)
+	}
+	for p, lv := range want {
+		if r.Marks[p] != lv {
+			t.Errorf("%s: %q, want %q", p, r.Marks[p], lv)
+		}
+	}
+	joined := strings.Join(r.Issues, "\n")
+	for _, s := range []string{"megaraid,0 · /dev/bus/0 (ST4000NM0035): S.M.A.R.T. 整体健康检查未通过", "PERC H730P Mini (/dev/bus/0): 超过 1 小时未读到其后的物理盘", "megaraid,1 · /dev/bus/6 (ST4000NM0035): 经控制器读取 S.M.A.R.T. 无应答"} {
+		if !strings.Contains(joined, s) {
+			t.Errorf("missing %q in\n%s", s, joined)
+		}
+	}
+	if strings.Contains(joined, "megaraid,1 · /dev/bus/0") {
+		t.Errorf("a disk behind the quiet controller raised its own issue:\n%s", joined)
+	}
+	if k := strings.Join(r.Keys, " "); !strings.Contains(k, "raidctl:/dev/bus/0:no-answer") {
+		t.Errorf("keys %s", k)
+	}
+
+	// JBOD: the system reads the disks itself; nothing to say.
+	if r := evaluateHealth(&HardwareInfo{CollectedAt: now, Controllers: []RAIDController{ctl("/dev/bus/0", "direct")}}, now); r.Level != HealthOK || r.Marks != nil {
+		t.Fatalf("direct: %s %v", r.Level, r.Issues)
 	}
 }

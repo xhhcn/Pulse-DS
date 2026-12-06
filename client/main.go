@@ -161,7 +161,7 @@ const maxPendingTCPingResults = 500
 
 // agentVersion is the release this agent was built for. The dashboard shows
 // it on the hardware tab, so it is bumped together with every release tag.
-const agentVersion = "1.1.1"
+const agentVersion = "1.1.2"
 
 // maxResponseBodyBytes caps how much of any HTTP response from the server (or
 // from the public-IP detection services) the agent is willing to read. A
@@ -1796,6 +1796,10 @@ func getOSInfo() OSInfo {
 		case "linux":
 			name = detectLinuxDistro()
 			icon = getOSIcon(name)
+			// The release goes with the name ("Debian 12", "Proxmox VE
+			// 8.3.0"), as the macOS name carries its version: it is what
+			// a list of hosts needs (which ones are past their support).
+			name = withRelease(name, linuxRelease(name))
 		case "darwin":
 			// Enrich the bare "macOS" label with the product version,
 			// and — where we can tell — the marketing name (Sonoma,
@@ -1817,7 +1821,14 @@ func getOSInfo() OSInfo {
 			}
 			icon = "devicon:apple"
 		case "windows":
+			// The product with its release ("Windows Server 2022
+			// Datacenter", "Windows 11 Pro"): gopsutil reads it from the
+			// registry and tells 11 from the "Windows 10" its
+			// ProductName still says.
 			name = "Windows"
+			if p, _, _, err := host.PlatformInformation(); err == nil {
+				name = windowsName(p)
+			}
 			icon = "logos:microsoft-windows-icon"
 		default:
 			// Capitalise the GOOS string ("freebsd" → "Freebsd"). GOOS values
@@ -1860,7 +1871,7 @@ func detectLinuxDistro() string {
 		return p
 	}
 	// Try to detect Linux distribution from /etc/os-release
-	data, err := os.ReadFile("/etc/os-release")
+	data, err := os.ReadFile(osReleasePath)
 	if err == nil {
 		content := string(data)
 		contentLower := strings.ToLower(content)

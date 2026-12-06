@@ -1,7 +1,7 @@
 /** One server row (a table row, a card or a phone row): render and patch in place. */
 import { esc, attr } from '../core/dom';
 import { dateTime, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
-import { flagHtml, icon, locationTitle, osMarkHtml } from '../core/icons';
+import { countryCode, flagHtml, icon, locationTitle, osMarkHtml } from '../core/icons';
 import { getLang, t } from '../core/i18n';
 import type { HealthKey, Server } from './state';
 
@@ -63,24 +63,41 @@ function uptimeState(s: Server, zh: boolean): { text: string; title: string } {
 
 /**
  * The location: its flag and its name (a code such as "DE" as the server
- * reports it). Where space is short (the table, a card, a phone row) the
- * flag stands alone and the name is kept for screen readers; the tooltip
- * names the country ("德国 (DE)").
+ * reports it). A row (the table, a phone row) shows the flag with the
+ * country's ISO code, so look-alike flags (NL and LU, ID and MC, RO and TD)
+ * and a reader who cannot tell their colours apart still get it right; a
+ * card shows the flag alone. The name stays for screen readers and the
+ * tooltip names the country ("德国 (DE)").
  */
 export function locationHtml(s: Server): string {
   if (!s.location) return '<span class="t-3">—</span>';
   const flag = flagHtml(s.location);
-  return `<span class="loc${flag ? ' has-flag' : ''}" title="${attr(locationTitle(s.location, getLang() === 'zh' ? 'zh-CN' : 'en'))}">${flag}<span class="loc-text">${esc(s.location)}</span></span>`;
+  const code = flag ? countryCode(s.location) : null;
+  return `<span class="loc${flag ? ' has-flag' : ''}" title="${attr(locationTitle(s.location, getLang() === 'zh' ? 'zh-CN' : 'en'))}">${flag}<span class="loc-text">${esc(s.location)}</span>${code ? `<span class="loc-code" aria-hidden="true">${esc(code)}</span>` : ''}</span>`;
+}
+
+/**
+ * The release in a system's name, as short as a row needs it: "12" for
+ * "Debian 12", "24.04" for "Ubuntu 24.04.1 LTS", "15.7" for "macOS Sequoia
+ * 15.7.4", "2022" for "Windows Server 2022 Datacenter", "3.20" for "Alpine
+ * Linux v3.20". "" when the name has none (an agent before 1.1.2 sends
+ * "Debian" alone; a rolling distribution has none) or only a snapshot date.
+ */
+export function osRelease(os: string): string {
+  const m = /(?:^|[\s(])v?(\d{1,4}(?:\.\d+){0,3})(?=$|[\s),-])/i.exec(os);
+  return m ? m[1].split('.').slice(0, 2).join('.') : '';
 }
 
 /**
  * The system: its mark (a plain monitor when it is not a known one) and its
- * name. As with the flag, the mark stands alone where space is short; the
- * dialog's head names it.
+ * name. A row shows the mark with the release, the part of the name a list
+ * of hosts is read for (which of them are past their support); the mark
+ * says the rest. The tooltip and the dialog's head give the whole name.
  */
 export function osHtml(s: Server): string {
   if (!s.osIcon && !s.os) return '<span class="t-3">—</span>';
-  return `<span class="os" title="${attr(s.os)}">${osMarkHtml(s.os, s.osIcon)}<span class="os-text">${esc(s.os || '—')}</span></span>`;
+  const rel = osRelease(s.os);
+  return `<span class="os" title="${attr(s.os)}">${osMarkHtml(s.os, s.osIcon)}<span class="os-text">${esc(s.os || '—')}</span>${rel ? `<span class="os-rel" aria-hidden="true">${esc(rel)}</span>` : ''}</span>`;
 }
 
 // Everything the phone row's meta line depends on, so a patch rewrites it
@@ -95,8 +112,8 @@ function metaHtml(s: Server): string {
   // system that never connected does not show a row of dashes.
   const zh = getLang() === 'zh';
   const when = !s.reported ? '' : s.online ? uptimeLong(s.uptime, zh) : uptimeState(s, zh).text;
-  // One line on every row, in the table's order: the flag, the system's
-  // mark, then the uptime.
+  // One line on every row, in the table's order: the flag with the
+  // country's code, the system's mark with its release, then the uptime.
   const parts = [
     s.location ? `<span class="meta-loc">${locationHtml(s)}</span>` : '',
     s.os || s.osIcon ? `<span class="meta-os">${osHtml(s)}</span>` : '',

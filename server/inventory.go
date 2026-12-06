@@ -195,8 +195,11 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 	if hw != nil {
 		for _, d := range hw.Disks {
 			kind := strings.ToUpper(d.Type)
-			if kind == "NVME" {
+			switch kind {
+			case "NVME":
 				kind = "NVMe"
+			case "RAID":
+				kind = pick(zh, "RAID 卷", "RAID volume")
 			}
 			size := ""
 			if d.SizeBytes > 0 {
@@ -212,6 +215,8 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 				status = "S.M.A.R.T. " + pick(zh, "通过", "passed")
 			case "failed":
 				status = "S.M.A.R.T. " + pick(zh, "未通过", "FAILED")
+			case "no-answer":
+				status = "S.M.A.R.T. " + pick(zh, "无应答", "no answer")
 			}
 			if d.WearPct != nil {
 				status = joinParts(status, pick(zh, "剩余寿命 ", "life left ")+strconv.FormatFloat(100-*d.WearPct, 'f', 0, 64)+"%")
@@ -220,7 +225,31 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 			if d.Firmware != "" {
 				firmware = pick(zh, "固件 ", "firmware ") + d.Firmware
 			}
-			rows = append(rows, invRow{cat: pick(zh, "磁盘", "Disk"), item: d.Device, model: d.Model, serial: d.Serial, spec: joinParts(size, kind, firmware, hours), status: status})
+			via := ""
+			if d.Via != "" {
+				via = pick(zh, "经 ", "via ") + controllerName(hw, d.Via)
+			}
+			rows = append(rows, invRow{cat: pick(zh, "磁盘", "Disk"), item: d.Device, model: d.Model, serial: d.Serial, spec: joinParts(size, kind, firmware, hours, via), status: status})
+		}
+		for _, c := range hw.Controllers {
+			disks := 0
+			for _, d := range hw.Disks {
+				if c.Path != "" && d.Via == c.Path {
+					disks++
+				}
+			}
+			item, driver := c.Path, c.Driver
+			if item == "" {
+				item, driver = c.Driver, ""
+			}
+			volumes, behind := "", ""
+			if len(c.Volumes) > 0 {
+				volumes = pick(zh, "卷 ", "volumes ") + strings.Join(c.Volumes, ", ")
+			}
+			if disks > 0 {
+				behind = pick(zh, fmt.Sprintf("%d 块物理盘", disks), countEN(disks, "physical disk", "physical disks"))
+			}
+			rows = append(rows, invRow{cat: pick(zh, "RAID 卡", "RAID controller"), item: item, model: c.Name, spec: joinParts(driver, volumes, behind), status: passthroughText(c.Passthrough, zh)})
 		}
 		for _, a := range hw.RAID {
 			status := raidStatus(a, zh)
@@ -276,6 +305,43 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 		}
 	}
 	return rows
+}
+
+// controllerName names the RAID controller a disk is read through, by the
+// path the disk's via gives.
+func controllerName(hw *HardwareInfo, path string) string {
+	for _, c := range hw.Controllers {
+		if c.Path == path && c.Name != "" {
+			return c.Name
+		}
+	}
+	return path
+}
+
+// passthroughText says in words whether the disks behind a RAID controller
+// are read, as the hardware tab does.
+func passthroughText(state string, zh bool) string {
+	switch state {
+	case "ok":
+		return pick(zh, "物理盘经控制器读取", "disks read through it")
+	case "direct":
+		return pick(zh, "JBOD 直通，物理盘由系统直接读取", "JBOD: its disks are read directly by the system")
+	case "no-answer":
+		return pick(zh, "超过 1 小时未读到物理盘", "no disk readings for over an hour")
+	case "off":
+		return pick(zh, "已关闭读取（RAID_PASSTHROUGH=off）", "reading turned off (RAID_PASSTHROUGH=off)")
+	case "no-smartctl":
+		return pick(zh, "未安装 smartmontools", "smartmontools not installed")
+	case "old-smartctl":
+		return pick(zh, "smartctl 版本过旧（需 7.0 以上）", "smartctl too old (7.0 or later needed)")
+	case "timeout":
+		return pick(zh, "控制器未及时响应", "the controller did not answer in time")
+	case "error":
+		return pick(zh, "未能列出物理盘", "could not list its disks")
+	case "unsupported":
+		return pick(zh, "不读取此类控制器的物理盘", "its disks are not read")
+	}
+	return ""
 }
 
 // cacheText writes an L3 cache the way the hardware tab does: "8 MiB",

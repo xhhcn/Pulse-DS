@@ -857,6 +857,33 @@ func TestHealthKeysFollowSerials(t *testing.T) {
 	}
 }
 
+func TestHealthKeysOfDisksBehindAController(t *testing.T) {
+	hot := 70.0
+	// Two controllers each have a megaraid,0; without a serial the key
+	// carries the controller's path, with one it is the serial.
+	r := evaluateHealth(&HardwareInfo{Disks: []DiskHardware{
+		{Device: "megaraid,0", Via: "/dev/bus/6", Type: "hdd", TempC: &hot},
+		{Device: "megaraid,0", Via: "/dev/bus/7", Type: "hdd", TempC: &hot},
+		{Device: "megaraid,1", Via: "/dev/bus/6", Serial: "ZC1", Type: "hdd", TempC: &hot},
+	}}, time.Now())
+	want := map[string]bool{"disk:/dev/bus/6:megaraid,0:temp": true, "disk:/dev/bus/7:megaraid,0:temp": true, "disk:ZC1:temp": true}
+	if len(r.Keys) != 3 {
+		t.Fatalf("keys %v", r.Keys)
+	}
+	for _, k := range r.Keys {
+		if !want[k] {
+			t.Fatalf("keys %v", r.Keys)
+		}
+	}
+	// Two controllers: the text says which one each disk is behind.
+	joined := strings.Join(r.Issues, "|")
+	for _, s := range []string{"megaraid,0 · /dev/bus/6: 温度 70℃", "megaraid,0 · /dev/bus/7: 温度 70℃", "megaraid,1 · /dev/bus/6: 温度 70℃"} {
+		if !strings.Contains(joined, s) {
+			t.Fatalf("no %q in %v", s, r.Issues)
+		}
+	}
+}
+
 func TestHealthIssuesCapped(t *testing.T) {
 	// An agent reporting a hundred failing disks with absurd model names.
 	hw := &HardwareInfo{}

@@ -1716,13 +1716,14 @@ html.kb .filter-clear:focus-visible {
 /* One track per column. A column the view menu hides, or that the width
    leaves out, sets its track to nothing (an empty value: the next track
    moves up) and its cells to display: none. Who and where a host is comes
-   first and compact (its flag and its system's mark, each named by its
-   tooltip), then its hardware health and the readings; the network rates
-   take two short lines, so rows are 48 px. */
+   first and compact (its flag with the country's code, its system's mark
+   with the release, each named in full by its tooltip), then its hardware
+   health and the readings; the network rates take two short lines, so rows
+   are 48 px. */
 .srv-table {
   --t-name: minmax(180px, 2fr);
   --t-loc: 64px;
-  --t-os: 44px;
+  --t-os: 64px;
   --t-health: 84px;
   --t-cpu: minmax(110px, 1.4fr);
   --t-mem: minmax(110px, 1.4fr);
@@ -1735,6 +1736,9 @@ html.kb .filter-clear:focus-visible {
 /* "LOCATION" and its sort arrow need a little more than "位置" (no more
    weight than .srv-table, so the rules that leave the column out still win). */
 :where(html[lang='en']) .srv-table { --t-loc: 80px; }
+/* A list with no release to show (the public view, or agents before 1.1.2)
+   gives the system column the mark's width; same weight, same reason. */
+:where(.no-os-rel) .srv-table { --t-os: 44px; }
 .hide-col-loc .srv-table { --t-loc: ; }
 .hide-col-health .srv-table { --t-health: ; }
 .hide-col-cpu .srv-table { --t-cpu: ; }
@@ -1974,10 +1978,12 @@ html.kb .filter-clear:focus-visible {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-/* In a row (the table, a card, a phone row) the flag and the system's mark
-   stand alone: the tooltip names them, screen readers still read the name,
-   and the dialog's head spells them out. A location with no flag keeps its
-   name. */
+/* In a row (the table, a phone row) the flag and the system's mark carry
+   their short forms, the country's ISO code and the release ("DE", "12"):
+   what a list of hosts is read for, in the row's secondary ink. The full
+   names stay for screen readers and the tooltip, and the dialog's head
+   spells them out. A location with no flag keeps its name; a card's band
+   has room for the marks alone. */
 .srv-row .loc.has-flag .loc-text,
 .srv-row .os-text {
   position: absolute;
@@ -1986,6 +1992,26 @@ html.kb .filter-clear:focus-visible {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+.loc-code,
+.os-rel {
+  display: none;
+}
+.srv-row :is(.loc-code, .os-rel) {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.srv-row .loc-code {
+  letter-spacing: 0.04em;
+}
+.srv-row :is(.loc, .os) {
+  gap: 6px;
 }
 .copy-btn {
   opacity: 0;
@@ -2134,15 +2160,17 @@ html.kb .copy-btn:focus-visible {
   #monitor-root:not(.layout-cards) .srv-row > .c-health .m-label {
     display: none;
   }
-  /* One line on every card: the flag and the system's mark, then the
-     uptime; a location with no flag (its name) stops at 40 %. A line with
-     anything in it is as tall as a flag from the start; a host that never
-     reported has none and takes no room. */
+  /* One line on every card: the flag with the country's code, the
+     system's mark with its release, then the uptime, the three kept apart
+     by more than each pair holds together; a location with no flag (its
+     name) stops at 40 %. A line with anything in it is as tall as a flag
+     from the start; a host that never reported has none and takes no
+     room. */
   #monitor-root:not(.layout-cards) .srv-row > .c-meta {
     grid-area: meta;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 14px;
     white-space: nowrap;
     font-size: 12px;
     color: var(--text-2);
@@ -2164,6 +2192,9 @@ html.kb .copy-btn:focus-visible {
   .srv-row > .c-meta .loc,
   .srv-row > .c-meta .os {
     gap: 6px;
+  }
+  .srv-row > .c-meta :is(.loc-code, .os-rel) {
+    font-size: 12px;
   }
   #monitor-root:not(.layout-cards) .srv-row > .c-cpu { grid-area: cpu; }
   #monitor-root:not(.layout-cards) .srv-row > .c-mem { grid-area: mem; }
@@ -2292,7 +2323,7 @@ html.kb .copy-btn:focus-visible {
 #monitor-root.layout-cards.hide-col-os .srv-row > .c-loc {
   margin-right: -4px;
 }
-#monitor-root.layout-cards :is(.loc-text, .os-text) {
+#monitor-root.layout-cards :is(.loc-text, .os-text, .loc-code, .os-rel) {
   display: none;
 }
 #monitor-root.layout-cards .flag-icon {

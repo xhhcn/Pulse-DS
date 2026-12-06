@@ -31,6 +31,9 @@ type HardwareInfo struct {
 	Network     []NetInterface   `json:"network,omitempty"`
 	GPUs        []GPUInfo        `json:"gpus,omitempty"`
 	System      *SystemHardware  `json:"system,omitempty"`
+	// Hardware RAID controllers (agents 1.1.2+). Their volumes are in Disks
+	// with the type "raid"; the disks read through them carry their Via.
+	Controllers []RAIDController `json:"controllers,omitempty"`
 	// Marks is the server's verdict on single readings: which ones an issue
 	// was raised for and how serious it is, by path ("disks/0/temp",
 	// "sensors/12", "network/1/link") → "warn" or "crit". It is worked out
@@ -58,6 +61,8 @@ const (
 	maxHWGPUs        = 32
 	maxHWDIMMs       = 128
 	maxHWAdapters    = 16
+	maxHWControllers = 16
+	maxHWVolumes     = 64
 	maxHWLoad        = 3
 	maxHardwareBytes = 192 << 10
 
@@ -93,6 +98,10 @@ func boundHardware(hw *HardwareInfo) bool {
 	}
 	if hw.System != nil {
 		hw.System.DisplayAdapters = clampSlice(hw.System.DisplayAdapters, maxHWAdapters)
+	}
+	hw.Controllers = clampSlice(hw.Controllers, maxHWControllers)
+	for i := range hw.Controllers {
+		hw.Controllers[i].Volumes = clampSlice(hw.Controllers[i].Volumes, maxHWVolumes)
 	}
 	b, err := json.Marshal(hw)
 	return err == nil && len(b) <= maxHardwareBytes
@@ -149,7 +158,7 @@ type DiskHardware struct {
 	Firmware      string   `json:"firmware,omitempty"` // admin view only, like the BIOS version
 	Type          string   `json:"type,omitempty"`     // hdd, ssd, nvme
 	SizeBytes     uint64   `json:"size_bytes,omitempty"`
-	SMARTStatus   string   `json:"smart_status,omitempty"` // passed, failed, unknown
+	SMARTStatus   string   `json:"smart_status,omitempty"` // passed, failed, unknown; no-answer behind a RAID controller
 	TempC         *float64 `json:"temp_c,omitempty"`
 	PowerOnHours  *int64   `json:"power_on_hours,omitempty"`
 	Reallocated   *int64   `json:"reallocated,omitempty"`     // ATA attribute 5
@@ -158,11 +167,27 @@ type DiskHardware struct {
 	SpareAvailPct *float64 `json:"spare_avail_pct,omitempty"` // NVMe available spare
 	MediaErrors   *int64   `json:"media_errors,omitempty"`    // NVMe media and data integrity errors
 	WrittenBytes  uint64   `json:"written_bytes,omitempty"`   // lifetime host writes (NVMe data units)
-	ReadMBps      float64  `json:"read_mb_s"`
-	WriteMBps     float64  `json:"write_mb_s"`
-	ReadIOPS      float64  `json:"read_iops"`
-	WriteIOPS     float64  `json:"write_iops"`
-	UtilPct       float64  `json:"util_pct"`
+	// A physical disk behind a hardware RAID controller (agents 1.1.2+): the
+	// controller's path it is read through ("/dev/bus/6"; the disk is
+	// "megaraid,8"). It has no IO counters of its own.
+	Via       string  `json:"via,omitempty"`
+	ReadMBps  float64 `json:"read_mb_s"`
+	WriteMBps float64 `json:"write_mb_s"`
+	ReadIOPS  float64 `json:"read_iops"`
+	WriteIOPS float64 `json:"write_iops"`
+	UtilPct   float64 `json:"util_pct"`
+}
+
+// RAIDController is a hardware RAID controller an agent found (1.1.2+).
+type RAIDController struct {
+	Name    string   `json:"name"`              // "PERC H730P Mini"
+	Driver  string   `json:"driver"`            // megaraid_sas, hpsa, smartpqi
+	Path    string   `json:"path,omitempty"`    // what its disks' via says
+	Volumes []string `json:"volumes,omitempty"` // its logical volumes (sda)
+	// Reading the disks behind it: ok, direct (JBOD: the system reads
+	// them), off, no-smartctl, old-smartctl, timeout, error, no-answer (no
+	// round answered for an hour), unsupported; empty until the first read.
+	Passthrough string `json:"passthrough,omitempty"`
 }
 
 type FilesystemInfo struct {
@@ -559,23 +584,52 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		warn.add("stale", fmt.Sprintf("硬件数据已 %d 分钟未更新", mins), fmt.Sprintf("Hardware data is %d min old", mins))
 	}
 
+	// A controller whose disks have gone unread for an hour is one issue,
+	// not one per disk behind it.
+	quietCtrl := map[string]bool{}
+	for _, c := range hw.Controllers {
+		if c.Passthrough == "no-answer" && c.Path != "" {
+			quietCtrl[c.Path] = true
+		}
+	}
+	// With more than one controller, "megaraid,0" alone does not say which.
+	vias := map[string]bool{}
+	for _, d := range hw.Disks {
+		if d.Via != "" {
+			vias[d.Via] = true
+		}
+	}
+
 	driveTemps := false
 	for i, d := range hw.Disks {
 		p := fmt.Sprintf("disks/%d/", i)
 		name := d.Device
+		if d.Via != "" && len(vias) > 1 {
+			name += " · " + d.Via
+		}
 		if d.Model != "" {
-			name = d.Device + " (" + d.Model + ")"
+			name += " (" + d.Model + ")"
 		}
 		// Keyed by serial where there is one: sda and sdb can swap names at a
 		// reboot, and a standing issue must not look new (and its old name
 		// cleared) just because the kernel numbered the disks differently.
 		dk := d.Device
+		if d.Via != "" {
+			dk = d.Via + ":" + d.Device // megaraid,8 on each controller
+		}
 		if sn := strings.TrimSpace(d.Serial); sn != "" {
 			dk = sn
 		}
 		switch strings.ToLower(d.SMARTStatus) {
 		case "failed":
 			critOn(p+"smart", "disk:"+dk+":smart", name+": S.M.A.R.T. 整体健康检查未通过", name+": S.M.A.R.T. overall health FAILED")
+		case "no-answer":
+			// A disk behind a RAID controller that answered before and has
+			// stopped (agents 1.1.2+): the controller keeps a disk it has
+			// failed on its list.
+			if !quietCtrl[d.Via] {
+				warnOn(p+"smart", "disk:"+dk+":no-answer", name+": 经控制器读取 S.M.A.R.T. 无应答", name+": no S.M.A.R.T. answer through the controller")
+			}
 		}
 		if d.MediaErrors != nil && *d.MediaErrors > 0 {
 			critOn(p+"media", "disk:"+dk+":media", fmt.Sprintf("%s: NVMe 介质错误 %d", name, *d.MediaErrors), fmt.Sprintf("%s: %s", name, countEN(*d.MediaErrors, "NVMe media error", "NVMe media errors")))
@@ -607,6 +661,17 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 				warnOn(p+"temp", "disk:"+dk+":temp", zh, en)
 			}
 		}
+	}
+
+	for i, c := range hw.Controllers {
+		if c.Passthrough != "no-answer" {
+			continue
+		}
+		label := c.Name
+		if c.Path != "" {
+			label += " (" + c.Path + ")"
+		}
+		warnOn(fmt.Sprintf("controllers/%d/passthrough", i), "raidctl:"+c.Path+":no-answer", label+": 超过 1 小时未读到其后的物理盘", label+": no readings of the disks behind it for over an hour")
 	}
 
 	for i, r := range hw.RAID {

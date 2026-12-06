@@ -158,22 +158,40 @@ function diskType(v: unknown): string {
   return DISK_TYPE[raw.toLowerCase()] || raw.toUpperCase();
 }
 
-/** Disk card: the parts of "1 × SSD · 1.9 TB · S.M.A.R.T. OK", none when unknown. */
+/** A hardware RAID controller's logical volume (agents 1.1.2+). */
+function isVolume(d: any): boolean {
+  return String(d?.type || '').toLowerCase() === 'raid';
+}
+
+/**
+ * Disk card: the parts of "4 × HDD, 1 × RAID volume · 16 TB · S.M.A.R.T. OK",
+ * none when unknown. The capacity is the disks'; a RAID volume counts only
+ * where the disks behind it are not listed (they would count twice).
+ */
 export function diskSummary(s: Server): string[] {
-  const disks: any[] = Array.isArray(s.hardware?.disks) ? s.hardware.disks : [];
+  const hw = s.hardware;
+  const disks: any[] = Array.isArray(hw?.disks) ? hw.disks : [];
   if (!disks.length) return [];
+  const ctrls: any[] = Array.isArray(hw?.controllers) ? hw.controllers : [];
   const kinds = new Map<string, number>();
   let total = 0;
   let failed = 0;
+  let quiet = 0;
   disks.forEach((d) => {
-    const k = diskType(d.type);
+    const vol = isVolume(d);
+    const k = vol ? t('hw.raidVolume') : diskType(d.type);
     kinds.set(k, (kinds.get(k) || 0) + 1);
-    total += Number(d.size_bytes) || 0;
+    const c = vol ? ctrls.find((c) => Array.isArray(c.volumes) && c.volumes.includes(d.device)) : null;
+    const counted = !vol || !c?.path || !disks.some((p) => p.via === c.path);
+    if (counted) total += Number(d.size_bytes) || 0;
     if (d.smart_status === 'failed') failed++;
+    if (d.smart_status === 'no-answer') quiet++;
   });
   const kind = Array.from(kinds.entries()).map(([k, n]) => `${n} × ${k}`).join(', ');
   const parts = [kind, total ? bytesDecimal(total) : ''];
-  parts.push(failed ? t('detail.smartFailed', { n: failed }) : disks.some((d) => d.smart_status === 'passed') ? t('detail.smartOk') : '');
+  // "S.M.A.R.T. OK" only when no disk failed or stopped answering.
+  if (failed || quiet) parts.push(failed ? t('detail.smartFailed', { n: failed }) : '', quiet ? t('detail.smartNoAnswer', { n: quiet }) : '');
+  else if (disks.some((d) => d.smart_status === 'passed')) parts.push(t('detail.smartOk'));
   return parts.filter(Boolean);
 }
 
@@ -525,10 +543,25 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
   // Storage
   if (Array.isArray(hw.disks) && hw.disks.length) {
     const detail = hw.disks.some((d: any) => d.temp_c != null || d.power_on_hours != null || d.wear_pct != null || d.reallocated != null || d.pending != null || d.media_errors != null);
+    // Disks read through a RAID controller name it only where there are
+    // several: "megaraid,0" is otherwise plain enough.
+    const vias = new Set(hw.disks.map((d: any) => d.via).filter(Boolean));
     const rows = hw.disks.map((d: any, i: number) => {
       const mk = (f: string) => markOf(hw, `disks/${i}/${f}`);
-      const smart =
-        d.smart_status === 'failed' ? pill('crit', t('hw.smart.failed')) : d.smart_status === 'passed' ? pill('ok', t('hw.smart.passed')) : pill('unknown', t('hw.smart.unknown'));
+      const vol = isVolume(d);
+      // A disk behind a RAID controller that has stopped answering (agents
+      // 1.1.2+) is amber only where the server raised it, and grey where the
+      // controller as a whole is the issue.
+      const smart = vol
+        ? `<span class="t-3" title="${attr(t('hw.raidVolumeSmart'))}">—</span>`
+        : d.smart_status === 'failed'
+          ? pill('crit', t('hw.smart.failed'))
+          : d.smart_status === 'passed'
+            ? pill('ok', t('hw.smart.passed'))
+            : d.smart_status === 'no-answer'
+              ? `<span title="${attr(t('hw.smart.noAnswerTitle'))}">${pill(mk('smart') === 'warn' ? 'warn' : 'unknown', t('hw.smart.noAnswer'))}</span>`
+              : pill('unknown', t('hw.smart.unknown'));
+      const kind = [vol ? t('hw.raidVolume') : d.type ? diskType(d.type) : '', d.via && vias.size > 1 ? String(d.via) : ''].filter(Boolean).map(esc);
       // Life: the percentage on its own line; total written and (only when
       // it has dropped) spare capacity underneath, so the column stays narrow.
       let life = '—';
@@ -545,12 +578,13 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
       if (d.reallocated != null && d.reallocated > 0) sectors.push(esc(t('hw.realloc', { n: int(d.reallocated) })));
       if (d.pending != null && d.pending > 0) sectors.push(esc(t('hw.pending', { n: int(d.pending) })));
       // Serial and firmware: what an RMA ticket or a firmware advisory asks for.
-      const ids = [d.serial ? `<span class="mono">SN ${esc(d.serial)}</span>` : '', d.firmware ? esc(t('hw.firmwareShort', { v: d.firmware })) : ''].filter(Boolean);
+      // (A RAID volume's serial is its WWN, not a disk's: agents 1.1.2+ leave it out.)
+      const ids = [d.serial && !vol ? `<span class="mono">SN ${esc(d.serial)}</span>` : '', d.firmware ? esc(t('hw.firmwareShort', { v: d.firmware })) : ''].filter(Boolean);
       // Every cell puts its fact first and what qualifies it underneath (the
       // kind of drive, the serial, the IOPS), and the lists of parts wrap
       // between parts: ten columns then fit the widest dialog.
       return [
-        `<span class="font-semibold">${esc(d.device)}</span>${d.type ? `<div class="t-3 text-[12px]">${esc(diskType(d.type))}</div>` : ''}`,
+        `<span class="font-semibold">${esc(d.device)}</span>${kind.length ? `<div class="t-3 text-[12px]">${sepsHtml(kind)}</div>` : ''}`,
         `<div class="wrap">${esc(d.model || '—')}</div>${ids.length ? `<div class="t-3 text-[12px]">${sepsHtml(ids)}</div>` : ''}`,
         d.size_bytes ? esc(bytesDecimal(d.size_bytes)) : '—',
         smart,
@@ -566,17 +600,58 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
                   : '—',
             ]
           : []),
-        `${ratePair(speedMB(d.read_mb_s), speedMB(d.write_mb_s))}<div class="t-3 text-[12px]">${int(d.read_iops)} / ${int(d.write_iops)} IOPS</div>`,
-        miniBar(d.util_pct, 48),
+        // A disk behind a controller has no IO counters of its own: its volume has.
+        d.via ? '<span class="t-3">—</span>' : `${ratePair(speedMB(d.read_mb_s), speedMB(d.write_mb_s))}<div class="t-3 text-[12px]">${int(d.read_iops)} / ${int(d.write_iops)} IOPS</div>`,
+        d.via ? '<span class="t-3">—</span>' : miniBar(d.util_pct, 48),
       ];
     });
     const head = [t('hw.col.device'), t('hw.col.model'), t('hw.col.size'), t('hw.col.smart'), ...(detail ? [t('hw.col.temp'), t('hw.col.hours'), t('hw.col.life'), t('hw.col.sectors')] : []), t('hw.col.io'), t('hw.col.util')];
     // The hint is about a missing smartctl, so it only applies to drives that
     // implement SMART at all: SD cards and eMMC chips never do, and telling
     // their owner to install smartmontools would send them after nothing.
-    const smartCapable = hw.disks.some((d: any) => !['sd', 'emmc'].includes(String(d.type || '').toLowerCase()));
+    // A RAID volume has none either: the controller section says how its
+    // disks are read.
+    const smartCapable = hw.disks.some((d: any) => !['sd', 'emmc', 'raid'].includes(String(d.type || '').toLowerCase()));
     const hint = detail || !smartCapable ? '' : `<p class="text-[12px] t-3 mt-2">${esc(t('hw.smartHint'))}</p>`;
     out.push(section('hw.disks', 'hard-drive', hw.disks.length, table(head, rows) + hint));
+  }
+
+  // Hardware RAID controllers (agents 1.1.2+): their volumes, the disks read
+  // through them and whether that works. Plain text, unless the server raised
+  // an issue about it (no disk read through it for an hour).
+  if (Array.isArray(hw.controllers) && hw.controllers.length) {
+    const disks: any[] = Array.isArray(hw.disks) ? hw.disks : [];
+    const state: Record<string, string> = {
+      ok: 'hw.pt.ok',
+      direct: 'hw.pt.direct',
+      'no-answer': 'hw.pt.noAnswer',
+      off: 'hw.pt.off',
+      'no-smartctl': 'hw.pt.noSmartctl',
+      'old-smartctl': 'hw.pt.oldSmartctl',
+      timeout: 'hw.pt.timeout',
+      error: 'hw.pt.error',
+      unsupported: 'hw.pt.unsupported',
+    };
+    const rows = hw.controllers.map((c: any, i: number) => {
+      const behind = c.path ? disks.filter((d) => d.via === c.path).length : 0;
+      const ids = [c.driver ? esc(c.driver) : '', c.path ? esc(c.path) : ''].filter(Boolean);
+      const pt = String(c.passthrough || '');
+      const ptText = state[pt] ? t(state[pt]) : pt === '' && c.path ? t('hw.pt.pending') : pt;
+      return [
+        `<span class="font-semibold">${esc(c.name || c.driver || '—')}</span>${ids.length ? `<div class="t-3 text-[12px] mono">${sepsHtml(ids)}</div>` : ''}`,
+        Array.isArray(c.volumes) && c.volumes.length ? esc(c.volumes.join(', ')) : '<span class="t-3">—</span>',
+        behind ? int(behind) : '<span class="t-3">—</span>',
+        ptText ? `<span class="${toneCls(markOf(hw, `controllers/${i}/passthrough`)) || (pt === 'ok' || pt === 'direct' ? '' : 't-3')}">${esc(ptText)}</span>` : '<span class="t-3">—</span>',
+      ];
+    });
+    out.push(
+      section(
+        'hw.controllers',
+        'circuit-board',
+        hw.controllers.length,
+        table([t('hw.col.controller'), t('hw.col.volumes'), t('hw.col.behind'), t('hw.col.passthrough')], rows, ['38%', '16%', '14%', '32%']),
+      ),
+    );
   }
 
   if (Array.isArray(hw.filesystems) && hw.filesystems.length) {
