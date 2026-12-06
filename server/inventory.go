@@ -268,7 +268,7 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 				// zpool counts in powers of two (1.81T), and so does this.
 				size = pick(zh, fmt.Sprintf("%s，已用 %.0f%%", binarySize(z.SizeBytes), z.CapPct), fmt.Sprintf("%s, %.0f%% used", binarySize(z.SizeBytes), z.CapPct))
 			}
-			rows = append(rows, invRow{cat: pick(zh, "ZFS 池", "ZFS pool"), item: z.Name, model: z.Layout, spec: joinParts(members, size), status: z.State})
+			rows = append(rows, invRow{cat: pick(zh, "ZFS 池", "ZFS pool"), item: z.Name, model: z.Layout, spec: joinParts(members, size), status: zfsStatus(z, zh)})
 		}
 		for _, n := range hw.Network {
 			speed := ""
@@ -432,6 +432,44 @@ func raidStatus(a RAIDArray, zh bool) string {
 		op = pick(zh, "重建中 ", "rebuilding ")
 	}
 	return status + pick(zh, "，", ", ") + op + pct
+}
+
+// zfsStatus: a pool's state in the hardware tab's words, any resilver as
+// raidStatus puts an array's rebuild, and any errors ("降级，重建中 12.5% ·
+// 错误 3"). A state the tab has no word for stays zpool's own.
+func zfsStatus(z ZFSPool, zh bool) string {
+	var status string
+	switch strings.ToUpper(strings.TrimSpace(z.State)) {
+	case "ONLINE":
+		status = pick(zh, "正常", "healthy")
+	case "DEGRADED":
+		status = pick(zh, "降级", "degraded")
+	case "FAULTED":
+		status = pick(zh, "故障", "faulted")
+	case "OFFLINE":
+		status = pick(zh, "离线", "offline")
+	case "UNAVAIL":
+		status = pick(zh, "不可用", "unavailable")
+	case "REMOVED":
+		status = pick(zh, "已移除", "removed")
+	case "SUSPENDED":
+		status = pick(zh, "已挂起", "suspended")
+	default:
+		status = strings.TrimSpace(z.State)
+	}
+	if z.RebuildPct != nil {
+		op := pick(zh, "重建中 ", "resilvering ") + trimZero(strconv.FormatFloat(*z.RebuildPct, 'f', 1, 64)) + "%"
+		if status == "" {
+			status = op
+		} else {
+			status += pick(zh, "，", ", ") + op
+		}
+	}
+	errText := ""
+	if z.Errors > 0 {
+		errText = pick(zh, "错误 "+strconv.FormatInt(z.Errors, 10), countEN(z.Errors, "error", "errors"))
+	}
+	return joinParts(status, errText)
 }
 
 func joinWords(a, b string) string {

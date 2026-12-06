@@ -79,6 +79,7 @@ import Icon from './Icon.astro';
       </div>
       <p id="install-secret" class="field-hint flex items-start gap-2 !mt-0"><Icon name="key" size={13} class="shrink-0 mt-0.5" /><span data-i18n="admin.install.secretNote"></span></p>
       <p id="install-nosecret" class="field-hint text-[var(--warn)] flex items-start gap-2 !mt-0" hidden><Icon name="alert-triangle" size={13} class="shrink-0 mt-0.5" /><span data-i18n="admin.install.noSecret"></span></p>
+      <p id="install-cleartext" class="field-hint text-[var(--warn)] flex items-start gap-2 !mt-0" hidden><Icon name="alert-triangle" size={13} class="shrink-0 mt-0.5" /><span data-i18n="admin.install.cleartext"></span></p>
       <p id="install-error" class="field-error" role="alert" hidden></p>
     </div>
     <div class="modal-foot">
@@ -211,7 +212,13 @@ import Icon from './Icon.astro';
         <div>
           <label class="field-label" for="s-secret" data-i18n="settings.sharedSecret">Shared secret</label>
           <div class="flex gap-2">
-            <input id="s-secret" class="input mono flex-1" readonly />
+            <!-- Dots until the eye is pressed, as in the install dialog: copying takes the real secret. -->
+            <div class="field-pw flex-1 min-w-0">
+              <input id="s-secret" class="input mono has-eye" readonly autocomplete="off" spellcheck="false" />
+              <button type="button" id="s-secret-show" class="field-eye" aria-controls="s-secret" data-i18n-title="settings.secretShow">
+                <span class="i-show"><Icon name="eye" size={16} /></span><span class="i-hide" hidden><Icon name="eye-off" size={16} /></span>
+              </button>
+            </div>
             <button type="button" id="s-secret-copy" class="btn btn-lg btn-icon" data-i18n-title="common.copy"><span class="i-copy"><Icon name="copy" size={16} /></span><span class="i-check text-[var(--ok)]" hidden><Icon name="check" size={16} /></span></button>
             <button type="button" id="s-secret-regen" class="btn btn-lg btn-warn"><Icon name="key" size={16} /><span data-i18n="settings.regenerate">Regenerate</span></button>
           </div>

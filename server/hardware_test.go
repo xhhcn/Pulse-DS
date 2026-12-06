@@ -315,7 +315,7 @@ func TestSensorTemperatureRules(t *testing.T) {
 		}
 	}
 	joined := strings.Join(r.Issues, "\n")
-	if !strings.Contains(joined, "温度 CPU Temp: 92℃") || !strings.Contains(strings.Join(r.IssuesEN, "\n"), "Temperature CPU Temp: 92°C") {
+	if !strings.Contains(joined, "温度 CPU Temp: 92°C") || !strings.Contains(strings.Join(r.IssuesEN, "\n"), "Temperature CPU Temp: 92°C") {
 		t.Errorf("BMC reading without its unit: %v / %v", r.Issues, r.IssuesEN)
 	}
 	if len(r.Issues) != 4 {
@@ -435,17 +435,17 @@ func TestMarksFollowTheIssues(t *testing.T) {
 
 func TestSensorReadingUnits(t *testing.T) {
 	for _, c := range []struct {
-		s      Sensor
-		zh, en string
+		s    Sensor
+		want string
 	}{
-		{Sensor{Value: 92, Unit: "C"}, "92℃", "92°C"},
-		{Sensor{Value: 12000, Unit: "RPM"}, "12000 RPM", "12000 RPM"},
-		{Sensor{Value: 12.448, Unit: "V"}, "12.448 V", "12.448 V"},
-		{Sensor{Value: 10.9, Unit: "V"}, "10.9 V", "10.9 V"},
-		{Sensor{Text: "Presence detected, Failure detected"}, "Presence detected, Failure detected", "Presence detected, Failure detected"},
+		{Sensor{Value: 92, Unit: "C"}, "92°C"},
+		{Sensor{Value: 12000, Unit: "RPM"}, "12000 RPM"},
+		{Sensor{Value: 12.448, Unit: "V"}, "12.448 V"},
+		{Sensor{Value: 10.9, Unit: "V"}, "10.9 V"},
+		{Sensor{Text: "Presence detected, Failure detected"}, "Presence detected, Failure detected"},
 	} {
-		if zh, en := sensorReading(c.s, true), sensorReading(c.s, false); zh != c.zh || en != c.en {
-			t.Errorf("%+v: %q / %q, want %q / %q", c.s, zh, en, c.zh, c.en)
+		if got := sensorReading(c.s); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.s, got, c.want)
 		}
 	}
 }
@@ -491,7 +491,7 @@ func TestBMCVerdicts(t *testing.T) {
 		}
 	}
 	joined := strings.Join(r.Issues, "\n")
-	for _, s := range []string{"温度 CPU Temp: 92℃", "风扇 FAN2: 300 RPM", "部件 Drive 0: Drive Present, Drive Fault", "电源 PS2 Status: Presence detected, Power Supply AC lost"} {
+	for _, s := range []string{"温度 CPU Temp: 92°C", "风扇 FAN2: 300 RPM", "部件 Drive 0: Drive Present, Drive Fault", "电源 PS2 Status: Presence detected, Power Supply AC lost"} {
 		if !strings.Contains(joined, s) {
 			t.Errorf("missing %q in %v", s, r.Issues)
 		}

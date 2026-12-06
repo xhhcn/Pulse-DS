@@ -473,7 +473,7 @@ func maskHardwareForPublic(hw *HardwareInfo) *HardwareInfo {
 // issueList collects health issues in both UI languages, each with a stable
 // key: what is wrong and where ("disk:sda:realloc", "fs:/data:usage"), with
 // none of the changing figures in the text. The alert engine tracks issues
-// by key, so "温度 86℃" turning into "温度 87℃" is the same issue, while two
+// by key, so "温度 86°C" turning into "温度 87°C" is the same issue, while two
 // disks with the same problem are two. The slices stay index-aligned so one
 // sort order applies to all three.
 type issueList struct{ key, zh, en []string }
@@ -654,7 +654,7 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		if d.TempC != nil {
 			driveTemps = true
 			w, c := diskTempLimits(d.Type)
-			zh, en := fmt.Sprintf("%s: 温度 %.0f℃", name, *d.TempC), fmt.Sprintf("%s: temperature %.0f°C", name, *d.TempC)
+			zh, en := fmt.Sprintf("%s: 温度 %.0f°C", name, *d.TempC), fmt.Sprintf("%s: temperature %.0f°C", name, *d.TempC)
 			if *d.TempC >= c {
 				critOn(p+"temp", "disk:"+dk+":temp", zh, en)
 			} else if *d.TempC >= w {
@@ -763,10 +763,10 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		// whatever the reading is; non-critical is a warning.
 		switch bmcLevel(s.Status) {
 		case "cr", "nr":
-			critOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s, true)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s, false)))
+			critOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
 			continue
 		case "nc":
-			warnOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s, true)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s, false)))
+			warnOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
 			continue
 		}
 		switch s.Kind {
@@ -789,7 +789,7 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 				continue
 			}
 			w, c := sensorTempLimits(s)
-			zh, en := fmt.Sprintf("%s 温度 %.0f℃", sensorName(s), s.Value), fmt.Sprintf("%s temperature %.0f°C", sensorName(s), s.Value)
+			zh, en := fmt.Sprintf("%s 温度 %.0f°C", sensorName(s), s.Value), fmt.Sprintf("%s temperature %.0f°C", sensorName(s), s.Value)
 			if c > 0 && s.Value >= c {
 				critOn(p, "sensor:"+sensorKey(s)+":temp", zh, en)
 			} else if s.Value >= w {
@@ -833,7 +833,7 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 
 	for gi, g := range hw.GPUs {
 		if g.TempC >= healthTempWarnC {
-			warnOn(fmt.Sprintf("gpus/%d/temp", gi), fmt.Sprintf("gpu:%d:temp", gi), fmt.Sprintf("GPU %s 温度 %.0f℃", g.Name, g.TempC), fmt.Sprintf("GPU %s temperature %.0f°C", g.Name, g.TempC))
+			warnOn(fmt.Sprintf("gpus/%d/temp", gi), fmt.Sprintf("gpu:%d:temp", gi), fmt.Sprintf("GPU %s 温度 %.0f°C", g.Name, g.TempC), fmt.Sprintf("GPU %s temperature %.0f°C", g.Name, g.TempC))
 		}
 	}
 
@@ -869,17 +869,15 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 }
 
 // sensorReading is a sensor's reading as an issue quotes it: the BMC's text
-// for a discrete sensor, else the value with its unit ("92℃", "10.9 V").
-func sensorReading(s Sensor, zh bool) string {
+// for a discrete sensor, else the value with its unit ("92°C", "10.9 V"), the
+// same in both languages (the page writes °C in both too).
+func sensorReading(s Sensor) string {
 	if s.Text != "" {
 		return s.Text
 	}
 	v := strconv.FormatFloat(math.Round(s.Value*1000)/1000, 'f', -1, 64) // 12000 RPM, not 1.2e+04
 	switch s.Unit {
 	case "C":
-		if zh {
-			return v + "℃"
-		}
 		return v + "°C"
 	case "":
 		return v

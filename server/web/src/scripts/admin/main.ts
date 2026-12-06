@@ -184,6 +184,9 @@ function trafficRow(dir: 'in' | 'out', hasAgent: boolean, value: number): string
 function renderRowHtml(s: any): string {
   const hasAgent = hasAgentOf(s);
   const online = s.alert !== true && hasAgent;
+  // As on the dashboard: a host whose agent never reported is grey, not red.
+  const dot = !hasAgent ? 'dot-wait' : online ? 'dot-online' : 'dot-offline';
+  const dotLabel = t(!hasAgent ? 'dash.status.pending' : online ? 'common.online' : 'common.offline');
   // The short form the dashboard's totals use: a list row has less room than the dialog.
   const type = s.virtualization_type === 'DS' ? t('admin.type.DS') : s.virtualization_type === 'VPS' ? t('detail.type.VPS') : s.virtualization_type;
   // Identity and settings in words, the one state that needs attention in its colour.
@@ -218,7 +221,7 @@ function renderRowHtml(s: any): string {
 <div class="admin-row" role="listitem" draggable="true" data-id="${attr(s.id)}">
   <div class="a-grip drag-handle" role="button" tabindex="0" title="${attr(drag)}" aria-label="${attr(t('admin.reorder.label', { name: s.name || '' }))}" aria-describedby="reorder-help">${icon('grip', 16)}</div>
   <div class="a-main">
-    <div class="a-title"><span class="dot ${online ? 'dot-online' : 'dot-offline'}"></span><span class="a-name">${esc(s.name || '')}</span></div>
+    <div class="a-title"><span class="dot ${dot}" title="${attr(dotLabel)}"></span><span class="a-name">${esc(s.name || '')}</span></div>
     <div class="a-meta">${meta}</div>
   </div>
   <div class="a-sys${sys ? '' : ' is-empty'}">${sys || '<span class="t-3">—</span>'}</div>
@@ -511,6 +514,28 @@ function wireList(): void {
 let installFor: any = null;
 const copyTimers = new WeakMap<HTMLElement, number>();
 
+/**
+ * Whether agents would reach this server over plain HTTP across a public
+ * network: the commands carry this page's address. Loopback, private,
+ * link-local and shared (CGNAT, as Tailscale uses) addresses and private
+ * names (a name without a dot, .local, .lan, .internal, .home.arpa) are left
+ * alone; behind a VPN the note says it can be ignored.
+ */
+function cleartextPublic(): boolean {
+  if (window.location.protocol !== 'http:') return false;
+  const h = window.location.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h.includes('.') && !h.includes(':')) return false;
+  if (/(^|\.)(localhost|local|lan|internal|home\.arpa)$/.test(h)) return false;
+  const v4 = h.match(/^(\d+)\.(\d+)\.\d+\.\d+$/);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    return !(a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254));
+  }
+  if (h.includes(':')) return !(h === '::1' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h));
+  return true;
+}
+
 /** Both commands with the secret masked, or one of them in full (`reveal`). */
 function renderInstall(reveal: '' | 'linux' | 'windows' = ''): void {
   const s = installFor;
@@ -520,6 +545,7 @@ function renderInstall(reveal: '' | 'linux' | 'windows' = ''): void {
   (document.getElementById('install-windows') as HTMLElement).textContent = windowsCommand(s, reveal !== 'windows');
   (document.getElementById('install-secret') as HTMLElement).hidden = !hasSecret;
   (document.getElementById('install-nosecret') as HTMLElement).hidden = hasSecret;
+  (document.getElementById('install-cleartext') as HTMLElement).hidden = !cleartextPublic();
 }
 
 function openInstall(s: any): void {
@@ -777,6 +803,22 @@ let privacyCfg: any = {};
 let pendingShareToken = '';
 let pendingShareSeconds = 0;
 let secretPending = false;
+// The shared secret in the general tab: the field shows dots until its eye is
+// pressed (as the install dialog does), so a screen shared or watched does
+// not give it away; copying and saving take this value, never the field's.
+let secretValue = '';
+let secretShown = false;
+
+function showSecret(show: boolean): void {
+  const shown = (secretShown = show && !!secretValue);
+  $('s-secret').value = shown ? secretValue : secretValue ? '••••' : '';
+  const eye = document.getElementById('s-secret-show') as HTMLButtonElement;
+  (eye.querySelector('.i-show') as HTMLElement).hidden = shown;
+  (eye.querySelector('.i-hide') as HTMLElement).hidden = !shown;
+  eye.disabled = !secretValue;
+  eye.setAttribute('data-i18n-title', shown ? 'settings.secretHide' : 'settings.secretShow');
+  applyI18n(eye.parentElement as HTMLElement);
+}
 
 function $(id: string): HTMLInputElement {
   return document.getElementById(id) as HTMLInputElement;
@@ -890,7 +932,8 @@ function fillSettings([nav, priv, tcp, alerts]: SettingsData): void {
     secretPending = false;
     $('s-text').value = navbarCfg.text || 'Pulse-DS';
     $('s-logo').value = navbarCfg.logo || '';
-    $('s-secret').value = navbarCfg.shared_secret || '';
+    secretValue = navbarCfg.shared_secret || '';
+    showSecret(false);
     $('s-secret').classList.remove('border-[var(--warn)]');
     (document.getElementById('s-secret-note') as HTMLElement).hidden = true;
     $('s-show-cards').checked = navbarCfg.hide_cards !== true;
@@ -925,7 +968,7 @@ function collectNavbar(): any {
   return {
     text: $('s-text').value.trim() || 'Pulse-DS',
     logo: $('s-logo').value.trim(),
-    shared_secret: $('s-secret').value,
+    shared_secret: secretValue,
     show_traffic: $('s-show-traffic').checked,
     hide_tags: !$('s-show-tags').checked,
     hide_cards: !$('s-show-cards').checked,
@@ -1040,20 +1083,30 @@ function setupSettings(): void {
   settingsRoot.addEventListener('input', edited);
   settingsRoot.addEventListener('change', edited);
   settingsRoot.addEventListener('click', (e) => {
-    if (!(e.target as HTMLElement).closest('[data-stab], [data-modal-close], #settings-save')) edited();
+    if (!(e.target as HTMLElement).closest('[data-stab], [data-modal-close], #settings-save, #s-secret-show, #s-secret-copy')) edited();
   });
   document.querySelectorAll<HTMLElement>('[data-stab]').forEach((b) => b.addEventListener('click', () => showSTab(b.dataset.stab as STab)));
   document.getElementById('settings-save')?.addEventListener('click', saveSettings);
 
+  document.getElementById('s-secret-show')?.addEventListener('click', () => showSecret(!secretShown));
   document.getElementById('s-secret-copy')?.addEventListener('click', async (e) => {
-    const ok = await copyText($('s-secret').value);
-    flashCopied(e.currentTarget as HTMLElement, ok, t('common.copied'), t('common.copyFailed'));
+    const btn = e.currentTarget as HTMLElement;
+    const ok = await copyText(secretValue);
+    flashCopied(btn, ok, t('common.copied'), t('common.copyFailed'));
+    // No clipboard (a plain-HTTP address, a refused permission): show the
+    // secret and select it, so it can be copied by hand.
+    if (!ok && secretValue) {
+      showSecret(true);
+      $('s-secret').focus();
+      $('s-secret').select();
+    }
   });
   document.getElementById('s-secret-regen')?.addEventListener('click', () => modals.regen.open());
   document.getElementById('regen-confirm')?.addEventListener('click', () => {
     settingsEdited = true;
     modals.regen.close();
-    $('s-secret').value = randomToken(12, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_');
+    secretValue = randomToken(12, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_');
+    showSecret(secretShown);
     $('s-secret').classList.add('border-[var(--warn)]');
     secretPending = true;
     const note = document.getElementById('s-secret-note') as HTMLElement;

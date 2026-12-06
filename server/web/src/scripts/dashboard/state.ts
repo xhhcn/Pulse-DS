@@ -1,6 +1,7 @@
 /** View-model helpers for the public dashboard. */
 import { clampPct, uptimeHours } from '../core/format';
 import { getLang } from '../core/i18n';
+import { countryCode, locationName } from '../core/icons';
 
 export type HealthKey = 'ok' | 'warn' | 'critical' | 'unknown' | '';
 export type FilterKey = 'all' | 'online' | 'offline' | 'attention';
@@ -156,7 +157,10 @@ const HEALTH_RANK: Record<string, number> = { critical: 0, warn: 1, unknown: 2, 
 
 export function matchesQuery(s: Server, q: string): boolean {
   if (!q) return true;
-  const hay = [s.name, s.location, s.os, s.cpuModel, s.raw?.ipv4, s.raw?.ipv6, s.type, ...s.tags].join(' | ').toLowerCase();
+  // The location as the page shows it too: the country's name in the page's
+  // language and its code, whichever of the two the agent reported.
+  const place = s.location ? [locationName(s.location, getLang() === 'zh' ? 'zh-CN' : 'en'), countryCode(s.location)] : [];
+  const hay = [s.name, s.location, ...place, s.os, s.cpuModel, s.raw?.ipv4, s.raw?.ipv6, s.type, ...s.tags].join(' | ').toLowerCase();
   return q
     .split(/\s+/)
     .filter(Boolean)

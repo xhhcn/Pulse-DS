@@ -65,7 +65,11 @@ const filters = [
     </div>
     <section class="card dash-card" id="monitor-root">
       <div class="dash-head">
-        <h1 id="all-systems-title" class="dash-title" data-i18n="dash.title">Servers</h1>
+        <div class="dash-heading dash-heading-row">
+          <h1 id="all-systems-title" class="dash-title" data-i18n="dash.title">Servers</h1>
+          <!-- How many hosts a filter or a status leaves in the list, while one does. -->
+          <p id="list-count" class="dash-count" aria-live="polite" hidden></p>
+        </div>
         <div class="list-toolbar">
           <div class="filter-box">
             <input id="system-filter-input" type="search" autocomplete="off" spellcheck="false" class="input" data-i18n-placeholder="dash.filter" placeholder="Filter…" aria-keyshortcuts="Control+K Meta+K /" data-i18n-title="dash.searchTitle" title="Filter servers by name, location, OS or CPU" />

@@ -101,6 +101,36 @@ func TestAlertRecoveryWithoutReboot(t *testing.T) {
 	}
 }
 
+// A host whose uptime stalls while the clock runs on (a VM paused, a
+// suspend) did not boot again: its uptime is longer than the time since its
+// last report, which a boot after that report could not be.
+func TestAlertStalledUptimeIsNoReboot(t *testing.T) {
+	e := testAlertEngine(t, newTestStore(t), alertT0.Add(-time.Hour))
+	step := func(m SystemMetric, now time.Time) []AlertEvent {
+		evs, _ := e.step([]SystemMetric{m}, now)
+		return evs
+	}
+	step(alertHost("a", alertT0, 86400, false), alertT0)
+	// Paused for two minutes while reporting stays within the grace: the
+	// boot estimate moves forward two minutes, the uptime does not go back.
+	next := alertT0.Add(2 * time.Minute)
+	if evs := step(alertHost("a", next, 86403, false), next); len(evs) != 0 {
+		t.Fatalf("stalled uptime read as a reboot: %+v", evs)
+	}
+	// Paused for ten minutes: offline, then back where it stopped.
+	step(alertHost("a", next, 86403, true), next.Add(2*time.Minute))
+	back := next.Add(10 * time.Minute)
+	evs := step(alertHost("a", back, 86406, false), back)
+	if eventKinds(evs) != "recovered" || evs[0].Rebooted {
+		t.Fatalf("resumed VM read as rebooted: %+v", evs)
+	}
+	// A real boot after that is still one.
+	later := back.Add(5 * time.Minute)
+	if evs := step(alertHost("a", later, 40, false), later); eventKinds(evs) != "reboot" {
+		t.Fatalf("boot after the pause: %+v", evs)
+	}
+}
+
 func TestAlertStartupQuietAndNeverReported(t *testing.T) {
 	e := testAlertEngine(t, newTestStore(t), alertT0)
 	stale := alertHost("a", alertT0.Add(-30*time.Minute), 100, true)
@@ -387,8 +417,8 @@ func TestRenderNotice(t *testing.T) {
 	if n := renderNotice("recovered", []AlertEvent{rec}, false, time.UTC, "P", at); !strings.Contains(n.Text, "Back after 2 h 5 min down, rebooted (up 3 min)") {
 		t.Fatalf("en recovery:\n%s", n.Text)
 	}
-	hw := AlertEvent{Kind: "hardware", Server: "a", Issues: []AlertIssue{{Zh: "md0 (raid1) 降级 1/2", En: "md0 (raid1) degraded 1/2", Critical: true}, {Zh: "sda: 温度 86℃", En: "sda: temperature 86°C"}}}
-	if n := renderNotice("hardware", []AlertEvent{hw}, true, time.UTC, "P", at); !strings.Contains(n.Text, "【硬件告警】a\n严重：md0 (raid1) 降级 1/2\n注意：sda: 温度 86℃") {
+	hw := AlertEvent{Kind: "hardware", Server: "a", Issues: []AlertIssue{{Zh: "md0 (raid1) 降级 1/2", En: "md0 (raid1) degraded 1/2", Critical: true}, {Zh: "sda: 温度 86°C", En: "sda: temperature 86°C"}}}
+	if n := renderNotice("hardware", []AlertEvent{hw}, true, time.UTC, "P", at); !strings.Contains(n.Text, "【硬件告警】a\n严重：md0 (raid1) 降级 1/2\n注意：sda: 温度 86°C") {
 		t.Fatalf("zh hardware:\n%s", n.Text)
 	}
 	hw2 := hw
@@ -769,7 +799,7 @@ func TestAdminInventoryCSV(t *testing.T) {
 		"fra-db-01,1,DE,内存条,DIMMA1,Samsung M391A2K43BB1,,16 GiB · DDR4 · 2400 MT/s · ECC · 2R,",
 		`fra-db-01,1,DE,磁盘,sda,"'=HYPERLINK(""x"")",WD-123,4 TB · HDD · 固件 81.00A81 · 通电 12000 小时,S.M.A.R.T. 通过`,
 		"fra-db-01,1,DE,阵列,md0,raid1,,2/2 块盘在线,正常，校验中 40%",
-		"fra-db-01,1,DE,ZFS 池,rpool,mirror,,2/2 块盘在线 · 1.8 TiB，已用 79%,ONLINE",
+		"fra-db-01,1,DE,ZFS 池,rpool,mirror,,2/2 块盘在线 · 1.8 TiB，已用 79%,正常",
 		"fra-db-01,1,DE,网卡,eno1,Intel I210 Gigabit Network Connection,,2.5 Gbps · 全双工 · MAC 0c:c4:7a:00:00:01,已连接",
 		"fra-db-01,1,DE,网卡,eno2,,,,未启用",
 		"fra-db-01,1,DE,探针,,Pulse-DS,,1.1.0,",
@@ -877,7 +907,7 @@ func TestHealthKeysOfDisksBehindAController(t *testing.T) {
 	}
 	// Two controllers: the text says which one each disk is behind.
 	joined := strings.Join(r.Issues, "|")
-	for _, s := range []string{"megaraid,0 · /dev/bus/6: 温度 70℃", "megaraid,0 · /dev/bus/7: 温度 70℃", "megaraid,1 · /dev/bus/6: 温度 70℃"} {
+	for _, s := range []string{"megaraid,0 · /dev/bus/6: 温度 70°C", "megaraid,0 · /dev/bus/7: 温度 70°C", "megaraid,1 · /dev/bus/6: 温度 70°C"} {
 		if !strings.Contains(joined, s) {
 			t.Fatalf("no %q in %v", s, r.Issues)
 		}

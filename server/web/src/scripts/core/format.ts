@@ -97,9 +97,23 @@ export function num(v: unknown, digits = 1): string {
   return Number.isFinite(n) ? n.toFixed(digits) : '—';
 }
 
+/**
+ * A count, the same in every browser: both of the page's languages group by
+ * threes with a comma, and, as ISO 80000-1 allows, a figure of four digits
+ * stays whole ("4200 IOPS", "12,345 IOPS"). Not toLocaleString(): a German
+ * browser would print "9.100" beside "3.35 GHz".
+ */
 export function int(v: unknown): string {
-  const n = Number(v);
-  return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return '—';
+  const digits = String(Math.abs(n));
+  return (n < 0 ? '-' : '') + (digits.length > 4 ? digits.replace(/\B(?=(\d{3})+$)/g, ',') : digits);
+}
+
+/** A rating or a reading as its maker writes it, never grouped: "3200 MT/s", "12000 RPM". */
+export function plainInt(v: unknown): string {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? String(n) : '—';
 }
 
 export function temp(v: unknown): string {

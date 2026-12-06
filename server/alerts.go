@@ -997,7 +997,11 @@ func (e *alertEngine) step(metrics []SystemMetric, now time.Time) (evs []AlertEv
 				rebooted = h.uptime-m.UptimeSecs > int64(rebootSlack/time.Second)
 			default:
 				// The estimate moves only by network delay between reports.
-				rebooted = boot.Sub(h.boot) > rebootSlack
+				// It also moves when the uptime stalls (a VM paused, a
+				// suspend), so the new boot must also fall after the last
+				// report: an uptime no longer than the time since then.
+				gap := int64(m.UpdatedAt.Sub(h.report) / time.Second)
+				rebooted = boot.Sub(h.boot) > rebootSlack && m.UptimeSecs < gap+int64(rebootSlack/time.Second)
 			}
 			h.report, h.at, h.uptime = m.UpdatedAt, m.UpdatedAt, m.UptimeSecs
 			if !boot.IsZero() {

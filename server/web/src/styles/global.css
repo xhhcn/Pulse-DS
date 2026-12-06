@@ -1534,6 +1534,19 @@ html.kb .stat:focus-visible {
 .dash-heading {
   min-width: 0;
 }
+/* The list's title with its count while a filter leaves hosts out ("9 / 25"). */
+.dash-heading-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.dash-count {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .dash-title {
   font-size: 16px;
   font-weight: 600;
@@ -1896,6 +1909,25 @@ html.kb .filter-clear:focus-visible {
   text-overflow: ellipsis;
   min-width: 0;
   flex: 0 1 auto;
+}
+/* In the list a long name takes a second line rather than losing its end,
+   which is where hosts of a kind differ ("…-edge-01", "…-edge-02"); only a
+   name longer than that is cut, and its tooltip and the dialog have it
+   whole. The dot and the copy button stay level with the first line. A
+   card's head has the room, and keeps one line. */
+#monitor-root:not(.layout-cards) .srv-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#monitor-root:not(.layout-cards) .c-name {
+  align-items: flex-start;
+}
+#monitor-root:not(.layout-cards) .c-name > .dot {
+  margin-top: 6px;
 }
 /* The keyboard ring goes round the whole row, inside it (the rows touch the
    table's border); browsers without :has() ring the name. */

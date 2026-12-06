@@ -142,28 +142,44 @@ function slugOf(name: string): string {
     .replace(/^-|-$/g, '');
 }
 
-/** A location's country in the page's language ("德国 (DE)"), for a flag's tooltip; the location as given otherwise. */
+// The long names of these differ between browsers (Chrome 「香港」, Firefox
+// and Safari 「中国香港特别行政区」, "Hong Kong SAR China"); their short names
+// are the same in all three. Other short names abbreviate ("US", "UK").
+const SHORT_REGIONS = new Set(['HK', 'MO', 'PS']);
 const regionNames = new Map<string, Intl.DisplayNames | null>();
+function regionName(code: string, lang: string): string {
+  const style = SHORT_REGIONS.has(code) ? 'short' : 'long';
+  const key = `${lang}|${style}`;
+  if (!regionNames.has(key)) {
+    let dn: Intl.DisplayNames | null = null;
+    try {
+      dn = new Intl.DisplayNames([lang], { type: 'region', style });
+    } catch {
+      /* an old browser: the location as given */
+    }
+    regionNames.set(key, dn);
+  }
+  try {
+    const name = regionNames.get(key)?.of(code) || '';
+    return name !== code ? name : '';
+  } catch {
+    return ''; // not a region it knows
+  }
+}
+
+/** A location's country in the page's language ("德国", "Germany"); the location as given when it names none. */
+export function locationName(location: unknown, lang: string): string {
+  const raw = String(location || '').trim();
+  const code = countryCode(raw);
+  return (code && regionName(code, lang)) || raw;
+}
+
+/** The same with the country's code ("德国 (DE)"), for a flag's tooltip and the system card. */
 export function locationTitle(location: unknown, lang: string): string {
   const raw = String(location || '').trim();
   const code = countryCode(raw);
-  if (!code) return raw;
-  if (!regionNames.has(lang)) {
-    let dn: Intl.DisplayNames | null = null;
-    try {
-      dn = new Intl.DisplayNames([lang], { type: 'region' });
-    } catch {
-      /* an old browser: the code alone */
-    }
-    regionNames.set(lang, dn);
-  }
-  let name = '';
-  try {
-    name = regionNames.get(lang)?.of(code) || '';
-  } catch {
-    /* not a region it knows */
-  }
-  return name && name !== code ? `${name} (${code})` : raw;
+  const name = code ? regionName(code, lang) : '';
+  return name ? `${name} (${code})` : raw;
 }
 
 /** A location's flag as an image (empty when there is none). */

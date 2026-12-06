@@ -1,14 +1,26 @@
 /** Hardware tab + issue list + system summary for the detail dialog. */
 import { esc, attr, sepsHtml, sepsText } from '../core/dom';
-import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, hours, int, linkSpeed, num, speedMB, temp, timeHMS } from '../core/format';
+import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, hours, int, linkSpeed, num, plainInt, speedMB, temp, timeHMS } from '../core/format';
 import { icon, locationTitle } from '../core/icons';
 import { getLang, t, tn } from '../core/i18n';
 import { fillClass } from './row';
 import type { Server } from './state';
 
-function pill(kind: 'ok' | 'warn' | 'crit' | 'unknown' | 'info', text: string): string {
-  return `<span class="pill pill-sm pill-${kind}">${esc(text)}</span>`;
+function pill(kind: 'ok' | 'warn' | 'crit' | 'unknown' | 'info', text: string, title = ''): string {
+  return `<span class="pill pill-sm pill-${kind}"${title ? ` title="${attr(title)}"` : ''}>${esc(text)}</span>`;
 }
+
+// A pool's state in the words the md arrays beside it use; the tooltip keeps
+// zpool's own word, which is what `zpool status` and its manual say.
+const ZFS_STATES: Record<string, string> = {
+  ONLINE: 'hw.healthy',
+  DEGRADED: 'hw.degraded',
+  FAULTED: 'hw.faulted',
+  OFFLINE: 'hw.offline',
+  UNAVAIL: 'hw.unavail',
+  REMOVED: 'hw.removed',
+  SUSPENDED: 'hw.suspended',
+};
 
 type Level = 'warn' | 'crit' | '';
 
@@ -336,7 +348,7 @@ function sensorChip(sn: any, label: string, title = ''): string {
     sn.kind === 'temp'
       ? temp(sn.value)
       : sn.kind === 'fan'
-        ? `${int(sn.value)} RPM`
+        ? `${plainInt(sn.value)} RPM`
         : sn.kind === 'psu' || sn.kind === 'state'
           ? esc(sn.text || '—')
           : `${num(sn.value, 2)} ${esc(sn.unit || '')}`;
@@ -512,7 +524,7 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
         esc(d.type || '—'),
         ...(withSpeed
           ? [
-              `${d.speed_mts ? `${int(d.speed_mts)} MT/s` : '—'}${d.speed_nominal ? ` <span class="t-3">${esc(t('hw.nominal'))}</span>` : ''}${d.configured_mts && d.configured_mts !== d.speed_mts ? ` <span class="t-3">${esc(t('hw.configured', { v: `${int(d.configured_mts)} MT/s` }))}</span>` : ''}`,
+              `${d.speed_mts ? `${plainInt(d.speed_mts)} MT/s` : '—'}${d.speed_nominal ? `<span class="t-3">${esc(t('hw.nominal'))}</span>` : ''}${d.configured_mts && d.configured_mts !== d.speed_mts ? `<span class="t-3">${esc(t('hw.configured', { v: `${plainInt(d.configured_mts)} MT/s` }))}</span>` : ''}`,
             ]
           : []),
         esc(d.manufacturer || '—'),
@@ -697,7 +709,7 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
   // any errors and a resilver. Agents before 1.0.15 read only the name and
   // the state (and never the errors), so the members say nothing then.
   (Array.isArray(hw.zfs) ? hw.zfs : []).forEach((z: any, i: number) => {
-    const ok = String(z.state || '').toUpperCase() === 'ONLINE';
+    const st = String(z.state || '').trim().toUpperCase();
     // How full the pool is (agents 1.1.1+): a dataset's free space is the
     // pool's, so the filesystems above cannot say it.
     const size = Number(z.size_bytes) || 0;
@@ -712,7 +724,7 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
       `<span class="font-semibold mono">${esc(z.name)}</span>${fill}`,
       z.layout ? `ZFS ${esc(z.layout)}` : 'ZFS',
       z.devices_total ? `${int(z.devices_online)} / ${int(z.devices_total)}` : '<span class="t-3">—</span>',
-      `${pill(ok ? 'ok' : 'crit', z.state || '—')}${errorText}${rebuild}`,
+      `${st ? pill(st === 'ONLINE' ? 'ok' : 'crit', ZFS_STATES[st] ? t(ZFS_STATES[st]) : st, t('hw.zpoolState', { s: st })) : '<span class="t-3">—</span>'}${errorText}${rebuild}`,
     ]);
   });
   if (raidRows.length) out.push(section('hw.raid', 'layers', raidRows.length, table([t('hw.col.array'), t('hw.col.level'), t('hw.col.members'), t('hw.col.state')], raidRows)));
@@ -785,7 +797,7 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     if (sy.board && sy.board !== sy.product) rows.push([t('detail.board'), esc(sy.board)]);
     if (sy.bios) rows.push([t('hw.firmware'), esc(sy.bios)]);
     if (Array.isArray(sy.display_adapters) && sy.display_adapters.length) {
-      const names = sy.display_adapters.map((n: string) => (/aspeed|matrox/i.test(n) ? `${esc(n)} <span class="t-3">${esc(t('hw.onboard'))}</span>` : esc(n)));
+      const names = sy.display_adapters.map((n: string) => (/aspeed|matrox/i.test(n) ? `${esc(n)}<span class="t-3">${esc(t('hw.onboard'))}</span>` : esc(n)));
       rows.push([t('hw.graphics'), sepsHtml(names)]);
     }
     const k = kernelRow(s);

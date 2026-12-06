@@ -87,3 +87,44 @@ func TestInventoryRAIDControllers(t *testing.T) {
 		}
 	}
 }
+
+// The CSV words a pool's state as the hardware tab does, with a resilver as
+// an array's rebuild is put, and its errors; zpool's own word when there is
+// no other.
+func TestInventoryZFSStatus(t *testing.T) {
+	pct := 12.54
+	whole := 40.0
+	for _, c := range []struct {
+		pool   ZFSPool
+		zh, en string
+	}{
+		{ZFSPool{State: "ONLINE"}, "正常", "healthy"},
+		{ZFSPool{State: "online"}, "正常", "healthy"},
+		{ZFSPool{State: "DEGRADED", RebuildPct: &pct}, "降级，重建中 12.5%", "degraded, resilvering 12.5%"},
+		{ZFSPool{State: "ONLINE", RebuildPct: &whole, Errors: 1}, "正常，重建中 40% · 错误 1", "healthy, resilvering 40% · 1 error"},
+		{ZFSPool{State: "FAULTED", Errors: 3}, "故障 · 错误 3", "faulted · 3 errors"},
+		{ZFSPool{State: "UNAVAIL"}, "不可用", "unavailable"},
+		{ZFSPool{State: "OFFLINE"}, "离线", "offline"},
+		{ZFSPool{State: "REMOVED"}, "已移除", "removed"},
+		{ZFSPool{State: "SUSPENDED"}, "已挂起", "suspended"},
+		{ZFSPool{State: "SPLIT"}, "SPLIT", "SPLIT"},
+		{ZFSPool{}, "", ""},
+	} {
+		if got := zfsStatus(c.pool, true); got != c.zh {
+			t.Errorf("zfsStatus(%+v, zh) = %q, want %q", c.pool, got, c.zh)
+		}
+		if got := zfsStatus(c.pool, false); got != c.en {
+			t.Errorf("zfsStatus(%+v, en) = %q, want %q", c.pool, got, c.en)
+		}
+	}
+	rows := inventoryRows(SystemMetric{Hardware: &HardwareInfo{ZFS: []ZFSPool{{Name: "tank", State: "DEGRADED", Layout: "raidz2", DevicesTotal: 6, DevicesOnline: 5, RebuildPct: &pct}}}}, true)
+	for _, r := range rows {
+		if r.item == "tank" {
+			if r.status != "降级，重建中 12.5%" || r.spec != "5/6 块盘在线" {
+				t.Errorf("tank: %+v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("no row for tank in %+v", rows)
+}

@@ -74,9 +74,14 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_NAME }}
+          # 1.0 follows every 1.x release: the 1.0 line ended at 1.0.15 and
+          # 1.1 upgrades it in place (same data directory, settings kept), so
+          # installs that pinned 1.0 keep getting fixes. Pre-releases are
+          # left out, as {{major}}.{{minor}} leaves them out.
           tags: |
             type=semver,pattern={{version}},value=${{ steps.version.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.tag }}
+            type=raw,value=1.0,enable=${{ startsWith(steps.version.outputs.version, '1.') && !contains(steps.version.outputs.version, '-') }}
             type=raw,value=latest
 
       - name: Build and push Docker image

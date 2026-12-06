@@ -10,7 +10,7 @@ import { icon } from '../core/icons';
 import { menuButton } from '../core/menu';
 import { beat } from '../core/nav';
 import { OPTIONAL_COLS, type OptionalCol } from './columns';
-import { DetailDialog, idFromHash } from './detail';
+import { DetailDialog, idFromHash, serverMissing } from './detail';
 import { osRelease, renderRow, patchRow } from './row';
 import { SORT_FIELDS, firstDir, matchesFilter, matchesQuery, normalize, rememberHardware, sortServers, type FilterKey, type Server, type SortField } from './state';
 import { getTCPingConfig, invalidateTCPingConfig } from './tcping';
@@ -211,9 +211,24 @@ function clearRows(): void {
   body.removeAttribute('role');
 }
 
+/** "9 / 25" beside the title while a filter or a status leaves hosts out of the list. */
+function renderCount(): void {
+  const el = document.getElementById('list-count');
+  if (!el) return;
+  const n = state.view.length;
+  const total = state.all.length;
+  const show = total > 0 && n !== total;
+  const key = show ? `${getLang()}|${n}|${total}` : '';
+  if (el.dataset.k === key) return;
+  el.dataset.k = key;
+  el.innerHTML = show ? `<span aria-hidden="true">${n} / ${total}</span><span class="sr-only">${esc(t('dash.listCount', { n, total }))}</span>` : '';
+  el.hidden = !show;
+}
+
 function paint(): void {
   computeView();
   renderStats();
+  renderCount();
   syncFilterMenu();
   // No release to show (the public view never carries one, nor do agents
   // before 1.1.2): the system column keeps to its mark. The whole list
@@ -348,6 +363,7 @@ function openPendingHash(): void {
   // A shared #server/… link opens while the page is still loading: nobody is
   // waiting on a click, so the dialog can wait longer for its inventory.
   if (state.byId.has(id)) detail.open(id, false, 2000);
+  else serverMissing();
 }
 
 async function loadOnce(): Promise<void> {
@@ -743,6 +759,7 @@ async function boot(): Promise<void> {
 
   detail = new DetailDialog({
     get: (id) => state.byId.get(id) || null,
+    listed: () => state.rendered,
     neighbors: (id) => {
       const i = state.view.findIndex((s) => s.id === id);
       return { prev: i > 0 ? state.view[i - 1].id : null, next: i >= 0 && i < state.view.length - 1 ? state.view[i + 1].id : null };

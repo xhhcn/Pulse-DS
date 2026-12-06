@@ -1,7 +1,7 @@
 /** One server row (a table row, a card or a phone row): render and patch in place. */
 import { esc, attr } from '../core/dom';
 import { dateTime, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
-import { countryCode, flagHtml, icon, locationTitle, osMarkHtml } from '../core/icons';
+import { countryCode, flagHtml, icon, locationName, locationTitle, osMarkHtml } from '../core/icons';
 import { getLang, t } from '../core/i18n';
 import type { HealthKey, Server } from './state';
 
@@ -62,18 +62,21 @@ function uptimeState(s: Server, zh: boolean): { text: string; title: string } {
 }
 
 /**
- * The location: its flag and its name (a code such as "DE" as the server
- * reports it). A row (the table, a phone row) shows the flag with the
- * country's ISO code, so look-alike flags (NL and LU, ID and MC, RO and TD)
- * and a reader who cannot tell their colours apart still get it right; a
- * card shows the flag alone. The name stays for screen readers and the
- * tooltip names the country ("德国 (DE)").
+ * The location: its flag and the country's name in the page's language
+ * (「德国」, "Germany"), whether the agent reported a code ("DE") or a name
+ * ("Germany"); a location that names no country stays as given. A row (the
+ * table, a phone row) shows the flag with the country's ISO code, so
+ * look-alike flags (NL and LU, ID and MC, RO and TD) and a reader who cannot
+ * tell their colours apart still get it right; a card shows the flag alone;
+ * the dialog's head shows the name. The name stays for screen readers and
+ * the tooltip gives both ("德国 (DE)").
  */
 export function locationHtml(s: Server): string {
   if (!s.location) return '<span class="t-3">—</span>';
+  const lang = getLang() === 'zh' ? 'zh-CN' : 'en';
   const flag = flagHtml(s.location);
   const code = flag ? countryCode(s.location) : null;
-  return `<span class="loc${flag ? ' has-flag' : ''}" title="${attr(locationTitle(s.location, getLang() === 'zh' ? 'zh-CN' : 'en'))}">${flag}<span class="loc-text">${esc(s.location)}</span>${code ? `<span class="loc-code" aria-hidden="true">${esc(code)}</span>` : ''}</span>`;
+  return `<span class="loc${flag ? ' has-flag' : ''}" title="${attr(locationTitle(s.location, lang))}">${flag}<span class="loc-text">${esc(locationName(s.location, lang))}</span>${code ? `<span class="loc-code" aria-hidden="true">${esc(code)}</span>` : ''}</span>`;
 }
 
 /**
@@ -122,7 +125,8 @@ function metaHtml(s: Server): string {
   return parts.filter(Boolean).join('');
 }
 
-function statusOf(s: Server): { dot: string; label: string } {
+/** A host's state: online, offline, or never reached by its agent. */
+export function statusOf(s: Server): { dot: string; label: string } {
   if (!s.reported) return { dot: 'dot-wait', label: t('dash.status.pending') };
   return s.online ? { dot: 'dot-online', label: t('common.online') } : { dot: 'dot-offline', label: t('common.offline') };
 }

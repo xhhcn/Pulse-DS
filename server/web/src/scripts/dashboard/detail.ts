@@ -7,7 +7,8 @@ import { bytes, capacityPair, dateTime, relativeAgo, speedMiB, uptimeLong } from
 import { icon } from '../core/icons';
 import { applyI18n, getLang, t } from '../core/i18n';
 import { Modal, topModal } from '../core/modal';
-import { fillClass, healthPill, locationHtml, osHtml } from './row';
+import { toast } from '../core/toast';
+import { fillClass, healthPill, locationHtml, osHtml, statusOf } from './row';
 import { renderTags } from './tags';
 import { cpuSummary, diskSummary, memorySummary, nicSummary, renderHardware, renderIssues, syncScrollHints, systemRows, updateScrollHint } from './hardware';
 import { TCPingPanel, latestLatencyHtml, prefetchTCPingHistory, tcpingConfigured } from './tcping';
@@ -17,6 +18,8 @@ type Tab = 'overview' | 'hardware' | 'tcping';
 
 export interface DetailHost {
   get(id: string): Server | null;
+  /** Whether the first snapshot is in, so a host it lacks is really missing. */
+  listed(): boolean;
   neighbors(id: string): { prev: string | null; next: string | null };
   showTraffic(): boolean;
   showTags(): boolean;
@@ -25,6 +28,16 @@ export interface DetailHost {
   hardwareStatus(id: string): 'loading' | 'failed' | 'idle';
   /** Resolves when the host's inventory is here (or cannot come within `ms`). */
   hardwareReady(id: string, ms: number): Promise<void>;
+}
+
+/**
+ * A #server/… link to a host this page does not list (removed, hidden from
+ * the home page, or mistyped): say so, instead of opening nothing, and drop
+ * the link's part that names it.
+ */
+export function serverMissing(): void {
+  toast(t('dash.serverMissing'), 'err', 5000);
+  history.replaceState(null, '', window.location.pathname + window.location.search);
 }
 
 export function idFromHash(): string | null {
@@ -215,8 +228,8 @@ export class DetailDialog {
       if (!id && this.modal.isOpen) {
         this.hashOwned = false;
         this.modal.close();
-      } else if (id && id !== this.id) {
-        this.open(id, false);
+      } else if (id && id !== this.id && !this.open(id, false) && this.host.listed()) {
+        serverMissing();
       }
     });
   }
@@ -407,7 +420,10 @@ export class DetailDialog {
 
   private renderHeader(s: Server): void {
     const zh = getLang() === 'zh';
-    this.q('dot').className = `dot ${s.online ? 'dot-online' : 'dot-offline'}`;
+    // A host whose agent never connected is not offline: the list's grey dot
+    // and 「等待接入」, not a red alarm for something that never ran.
+    const st = statusOf(s);
+    this.q('dot').className = `dot ${st.dot}`;
     this.q('name').textContent = s.name;
     this.q('name').title = s.name;
     // No hardware health (a VPS, or a host that never reported): leave the
@@ -415,7 +431,7 @@ export class DetailDialog {
     this.q('health').innerHTML = s.health ? healthPill(s, 'md') : '';
     this.q('health').hidden = !s.health;
     this.q('type').hidden = true;
-    const status = s.online ? `<span class="text-[var(--ok)]">${esc(t('common.online'))}</span>` : `<span class="text-[var(--crit)]">${esc(t('common.offline'))}</span>`;
+    const status = `<span class="${!s.reported ? 't-2' : s.online ? 'text-[var(--ok)]' : 'text-[var(--crit)]'}">${esc(st.label)}</span>`;
     const typeText = s.type === 'DS' ? t('detail.type.DS') : s.type === 'VPS' ? t('detail.type.VPS') : s.type;
     const uptime = s.reported && s.online && s.uptime ? uptimeLong(s.uptime, zh) : '';
     // Only what the host has actually told us: a system added in the admin
@@ -428,7 +444,7 @@ export class DetailDialog {
       s.location ? locationHtml(s) : '',
       // An offline host's last uptime describes nothing running; "updated … ago" below says when it was last seen.
       uptime ? `<span>${esc(t('detail.upFor', { t: uptime }))}</span>` : '',
-      s.reported ? updatedHtml(s.updatedAt, zh) : `<span class="t-3">${esc(t('admin.noAgent'))}</span>`,
+      s.reported ? updatedHtml(s.updatedAt, zh) : '',
     ].filter(Boolean).join('');
     const tags = this.q('tags');
     const shown = this.host.showTags() ? s.tags : [];
