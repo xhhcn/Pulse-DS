@@ -1,6 +1,6 @@
 /** One server row (a table row, a card or a phone row): render and patch in place. */
 import { esc, attr } from '../core/dom';
-import { dateTime, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
+import { fullStamp, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
 import { countryCode, flagHtml, icon, locationName, locationTitle, osMarkHtml } from '../core/icons';
 import { getLang, t } from '../core/i18n';
 import type { HealthKey, Server } from './state';
@@ -57,7 +57,7 @@ function uptimeState(s: Server, zh: boolean): { text: string; title: string } {
   const at = Date.parse(s.updatedAt);
   return {
     text: since ? t('dash.offlineFor', { t: since }) : t('common.offline'),
-    title: Number.isFinite(at) && at > 0 ? t('dash.lastReport', { t: dateTime(new Date(at)) }) : '',
+    title: Number.isFinite(at) && at > 0 ? t('dash.lastReport', { t: fullStamp(new Date(at)) }) : '',
   };
 }
 

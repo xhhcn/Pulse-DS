@@ -603,13 +603,19 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 	driveTemps := false
 	for i, d := range hw.Disks {
 		p := fmt.Sprintf("disks/%d/", i)
+		// The model in the language's brackets, the problem after its colon:
+		// 「sda（Samsung SSD 870）：重映射扇区 12」, "sda (Samsung SSD 870): 12 …".
 		name := d.Device
 		if d.Via != "" && len(vias) > 1 {
 			name += " · " + d.Via
 		}
+		zhName, enName := name, name
 		if d.Model != "" {
-			name += " (" + d.Model + ")"
+			zhName += "（" + d.Model + "）"
+			enName += " (" + d.Model + ")"
 		}
+		zhName += "："
+		enName += ": "
 		// Keyed by serial where there is one: sda and sdb can swap names at a
 		// reboot, and a standing issue must not look new (and its old name
 		// cleared) just because the kernel numbered the disks differently.
@@ -622,39 +628,39 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		}
 		switch strings.ToLower(d.SMARTStatus) {
 		case "failed":
-			critOn(p+"smart", "disk:"+dk+":smart", name+": S.M.A.R.T. 整体健康检查未通过", name+": S.M.A.R.T. overall health FAILED")
+			critOn(p+"smart", "disk:"+dk+":smart", zhName+"S.M.A.R.T. 整体健康检查未通过", enName+"S.M.A.R.T. overall health FAILED")
 		case "no-answer":
 			// A disk behind a RAID controller that answered before and has
 			// stopped (agents 1.1.2+): the controller keeps a disk it has
 			// failed on its list.
 			if !quietCtrl[d.Via] {
-				warnOn(p+"smart", "disk:"+dk+":no-answer", name+": 经控制器读取 S.M.A.R.T. 无应答", name+": no S.M.A.R.T. answer through the controller")
+				warnOn(p+"smart", "disk:"+dk+":no-answer", zhName+"经控制器读取 S.M.A.R.T. 无应答", enName+"no S.M.A.R.T. answer through the controller")
 			}
 		}
 		if d.MediaErrors != nil && *d.MediaErrors > 0 {
-			critOn(p+"media", "disk:"+dk+":media", fmt.Sprintf("%s: NVMe 介质错误 %d", name, *d.MediaErrors), fmt.Sprintf("%s: %s", name, countEN(*d.MediaErrors, "NVMe media error", "NVMe media errors")))
+			critOn(p+"media", "disk:"+dk+":media", fmt.Sprintf("%sNVMe 介质错误 %d", zhName, *d.MediaErrors), enName+countEN(*d.MediaErrors, "NVMe media error", "NVMe media errors"))
 		}
 		if d.SpareAvailPct != nil && *d.SpareAvailPct < healthNVMeSpareCritPct {
-			critOn(p+"spare", "disk:"+dk+":spare", fmt.Sprintf("%s: NVMe 可用备用块仅剩 %.0f%%", name, *d.SpareAvailPct), fmt.Sprintf("%s: NVMe spare capacity only %.0f%%", name, *d.SpareAvailPct))
+			critOn(p+"spare", "disk:"+dk+":spare", fmt.Sprintf("%sNVMe 可用备用块仅剩 %.0f%%", zhName, *d.SpareAvailPct), fmt.Sprintf("%sNVMe spare capacity only %.0f%%", enName, *d.SpareAvailPct))
 		}
 		if d.Reallocated != nil && *d.Reallocated > 0 {
-			warnOn(p+"realloc", "disk:"+dk+":realloc", fmt.Sprintf("%s: 重映射扇区 %d", name, *d.Reallocated), fmt.Sprintf("%s: %s", name, countEN(*d.Reallocated, "reallocated sector", "reallocated sectors")))
+			warnOn(p+"realloc", "disk:"+dk+":realloc", fmt.Sprintf("%s重映射扇区 %d", zhName, *d.Reallocated), enName+countEN(*d.Reallocated, "reallocated sector", "reallocated sectors"))
 		}
 		if d.Pending != nil && *d.Pending > 0 {
-			warnOn(p+"pending", "disk:"+dk+":pending", fmt.Sprintf("%s: 待映射扇区 %d", name, *d.Pending), fmt.Sprintf("%s: %s", name, countEN(*d.Pending, "pending sector", "pending sectors")))
+			warnOn(p+"pending", "disk:"+dk+":pending", fmt.Sprintf("%s待映射扇区 %d", zhName, *d.Pending), enName+countEN(*d.Pending, "pending sector", "pending sectors"))
 		}
 		if d.WearPct != nil && *d.WearPct >= healthNVMeWearWarnPct {
-			zh, en := fmt.Sprintf("%s: SSD 剩余寿命仅 %.0f%%", name, 100-*d.WearPct), fmt.Sprintf("%s: SSD life remaining only %.0f%%", name, 100-*d.WearPct)
+			zh, en := fmt.Sprintf("%sSSD 剩余寿命仅 %.0f%%", zhName, 100-*d.WearPct), fmt.Sprintf("%sSSD life remaining only %.0f%%", enName, 100-*d.WearPct)
 			if *d.WearPct >= 100 {
 				// NVMe and SAS count on past the rated endurance (up to 255 %).
-				zh, en = fmt.Sprintf("%s: SSD 已超出额定写入寿命（已用 %.0f%%）", name, *d.WearPct), fmt.Sprintf("%s: SSD past its rated endurance (%.0f%% used)", name, *d.WearPct)
+				zh, en = fmt.Sprintf("%sSSD 已超出额定写入寿命（已用 %.0f%%）", zhName, *d.WearPct), fmt.Sprintf("%sSSD past its rated endurance (%.0f%% used)", enName, *d.WearPct)
 			}
 			warnOn(p+"wear", "disk:"+dk+":wear", zh, en)
 		}
 		if d.TempC != nil {
 			driveTemps = true
 			w, c := diskTempLimits(d.Type)
-			zh, en := fmt.Sprintf("%s: 温度 %.0f°C", name, *d.TempC), fmt.Sprintf("%s: temperature %.0f°C", name, *d.TempC)
+			zh, en := fmt.Sprintf("%s温度 %.0f°C", zhName, *d.TempC), fmt.Sprintf("%stemperature %.0f°C", enName, *d.TempC)
 			if *d.TempC >= c {
 				critOn(p+"temp", "disk:"+dk+":temp", zh, en)
 			} else if *d.TempC >= w {
@@ -667,18 +673,22 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		if c.Passthrough != "no-answer" {
 			continue
 		}
-		label := c.Name
+		zhLabel, enLabel := c.Name, c.Name
 		if c.Path != "" {
-			label += " (" + c.Path + ")"
+			zhLabel += "（" + c.Path + "）"
+			enLabel += " (" + c.Path + ")"
 		}
-		warnOn(fmt.Sprintf("controllers/%d/passthrough", i), "raidctl:"+c.Path+":no-answer", label+": 超过 1 小时未读到其后的物理盘", label+": no readings of the disks behind it for over an hour")
+		warnOn(fmt.Sprintf("controllers/%d/passthrough", i), "raidctl:"+c.Path+":no-answer", zhLabel+"：超过 1 小时未读到其后的物理盘", enLabel+": no readings of the disks behind it for over an hour")
 	}
 
 	for i, r := range hw.RAID {
 		p := fmt.Sprintf("raid/%d/state", i)
-		label := r.Name
+		// 「md1（raid1）降级 1/2」: no space after a full-width bracket,
+		// one between a bare name and the Chinese that follows it.
+		zhLabel, enLabel := r.Name+" ", r.Name
 		if r.Level != "" {
-			label += " (" + r.Level + ")"
+			zhLabel = r.Name + "（" + r.Level + "）"
+			enLabel += " (" + r.Level + ")"
 		}
 		// Only a recovery rebuilds a member; agents before 1.1.1 do not say
 		// which operation the progress belongs to.
@@ -686,9 +696,9 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		switch {
 		case strings.EqualFold(r.State, "inactive"):
 			// Not assembled (members missing at boot): nothing on it can be read.
-			critOn(p, "raid:"+r.Name+":degraded", label+" 未激活", label+" inactive")
+			critOn(p, "raid:"+r.Name+":degraded", zhLabel+"未激活", enLabel+" inactive")
 		case r.Degraded || (r.DisksTotal > 0 && r.DisksActive < r.DisksTotal):
-			zh, en := label+" 降级", label+" degraded"
+			zh, en := zhLabel+"降级", enLabel+" degraded"
 			if r.DisksTotal > 0 {
 				zh += fmt.Sprintf(" %d/%d", r.DisksActive, r.DisksTotal)
 				en += fmt.Sprintf(" %d/%d", r.DisksActive, r.DisksTotal)
@@ -763,10 +773,10 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		// whatever the reading is; non-critical is a warning.
 		switch bmcLevel(s.Status) {
 		case "cr", "nr":
-			critOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
+			critOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s：%s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
 			continue
 		case "nc":
-			warnOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
+			warnOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s：%s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
 			continue
 		}
 		switch s.Kind {
@@ -779,7 +789,7 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 			}
 		case "psu":
 			if t := strings.ToLower(s.Text); strings.Contains(t, "failure") || strings.Contains(t, "lost") || strings.Contains(t, "fail") {
-				critOn(p, "sensor:"+sensorKey(s)+":psu", fmt.Sprintf("电源 %s: %s", sensorName(s), s.Text), fmt.Sprintf("PSU %s: %s", sensorName(s), s.Text))
+				critOn(p, "sensor:"+sensorKey(s)+":psu", fmt.Sprintf("电源 %s：%s", sensorName(s), s.Text), fmt.Sprintf("PSU %s: %s", sensorName(s), s.Text))
 			}
 		case "temp":
 			// A BMC judges its own sensors against the platform's thresholds

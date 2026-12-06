@@ -87,7 +87,7 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 		}
 		bios := ""
 		if s.BIOS != "" {
-			bios = "BIOS " + s.BIOS
+			bios = "BIOS " + biosText(s.BIOS, zh)
 		}
 		if s.Vendor != "" || s.Product != "" || s.Serial != "" || board != "" || bios != "" {
 			rows = append(rows, invRow{cat: pick(zh, "整机", "System"), model: joinWords(s.Vendor, s.Product), serial: s.Serial, spec: joinParts(board, bios)})
@@ -136,7 +136,7 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 			parts = append(parts, pick(zh, "最高 ", "max ")+ghz+" GHz")
 		}
 		if c.L3Cache != "" {
-			parts = append(parts, "L3 "+cacheText(c.L3Cache, c.L3Instances))
+			parts = append(parts, "L3 "+cacheText(c.L3Cache, c.L3Instances, zh))
 		}
 		cpuSpec = joinParts(parts...)
 	}
@@ -345,9 +345,10 @@ func passthroughText(state string, zh bool) string {
 }
 
 // cacheText writes an L3 cache the way the hardware tab does: "8 MiB",
-// "27.5 MiB", or the total with its parts when there are several
-// ("128 MiB (8 × 16 MiB)"). Agents report the size of one as "8192K".
-func cacheText(size string, instances int) string {
+// "27.5 MiB", or the total with its parts when there are several, in the
+// language's brackets ("128 MiB (8 × 16 MiB)", 「128 MiB（8 × 16 MiB）」).
+// Agents report the size of one as "8192K".
+func cacheText(size string, instances int, zh bool) string {
 	m := cacheSizeRe.FindStringSubmatch(strings.TrimSpace(size))
 	if m == nil {
 		return size
@@ -364,12 +365,37 @@ func cacheText(size string, instances int) string {
 	}
 	each := kibText(kib)
 	if instances > 1 {
-		return kibText(kib*float64(instances)) + " (" + strconv.Itoa(instances) + " × " + each + ")"
+		parts := strconv.Itoa(instances) + " × " + each
+		return kibText(kib*float64(instances)) + pick(zh, "（"+parts+"）", " ("+parts+")")
 	}
 	return each
 }
 
 var cacheSizeRe = regexp.MustCompile(`^([\d.]+)\s*([KMG])?`)
+
+// biosText writes an agent's "version (date)" with the date year first, in
+// the language's brackets, as the hardware tab does: SMBIOS writes the date
+// month first ("04/12/2022"), which most of the world reads as 4 December;
+// Windows agents already send "2022-04-12". Anything else, a two-digit year
+// included, is kept as reported.
+func biosText(s string, zh bool) string {
+	m := biosDateRe.FindStringSubmatch(s)
+	if m == nil {
+		return s
+	}
+	date := m[5]
+	if date == "" {
+		mo, _ := strconv.Atoi(m[2])
+		day, _ := strconv.Atoi(m[3])
+		if mo < 1 || mo > 12 || day < 1 || day > 31 {
+			return s
+		}
+		date = fmt.Sprintf("%s-%02d-%02d", m[4], mo, day)
+	}
+	return m[1] + pick(zh, "（"+date+"）", " ("+date+")")
+}
+
+var biosDateRe = regexp.MustCompile(`^(.*\S)\s+\((?:(\d{1,2})/(\d{1,2})/(\d{4})|(\d{4}-\d{2}-\d{2}))\)$`)
 
 func kibText(kib float64) string {
 	v, unit := kib, "KiB"

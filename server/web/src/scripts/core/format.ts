@@ -176,6 +176,22 @@ export function timeHMS(d: Date): string {
 export function dateTime(d: Date): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${timeHMS(d)}`;
 }
+/** A moment as short as it stays unambiguous: "04:48:42" today, "12-05 04:48:42" earlier this year, the whole date before. */
+export function stampText(d: Date, now = new Date()): string {
+  if (d.getFullYear() !== now.getFullYear()) return dateTime(d);
+  if (d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return timeHMS(d);
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${timeHMS(d)}`;
+}
+/** "UTC+08:00": this browser's offset at `d` (summer time included), as notifications write it. */
+export function utcOffset(d: Date): string {
+  const m = -d.getTimezoneOffset();
+  const a = Math.abs(m);
+  return `UTC${m < 0 ? '-' : '+'}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+}
+/** "2026-12-07 14:03:05 (UTC+08:00)": a moment in full, as every time's tooltip and the notifications write it. */
+export function fullStamp(d: Date): string {
+  return `${dateTime(d)} (${utcOffset(d)})`;
+}
 
 /**
  * Time since `iso` as a bare duration for table cells ("3 小时" / "3h"); ''

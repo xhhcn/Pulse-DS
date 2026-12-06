@@ -174,12 +174,13 @@ export function locationName(location: unknown, lang: string): string {
   return (code && regionName(code, lang)) || raw;
 }
 
-/** The same with the country's code ("德国 (DE)"), for a flag's tooltip and the system card. */
+/** The same with the country's code ("Germany (DE)", 「德国（DE）」), for a flag's tooltip and the system card. */
 export function locationTitle(location: unknown, lang: string): string {
   const raw = String(location || '').trim();
   const code = countryCode(raw);
   const name = code ? regionName(code, lang) : '';
-  return name ? `${name} (${code})` : raw;
+  if (!name) return raw;
+  return lang.startsWith('zh') ? `${name}（${code}）` : `${name} (${code})`;
 }
 
 /** A location's flag as an image (empty when there is none). */

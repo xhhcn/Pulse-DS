@@ -417,8 +417,8 @@ func TestRenderNotice(t *testing.T) {
 	if n := renderNotice("recovered", []AlertEvent{rec}, false, time.UTC, "P", at); !strings.Contains(n.Text, "Back after 2 h 5 min down, rebooted (up 3 min)") {
 		t.Fatalf("en recovery:\n%s", n.Text)
 	}
-	hw := AlertEvent{Kind: "hardware", Server: "a", Issues: []AlertIssue{{Zh: "md0 (raid1) 降级 1/2", En: "md0 (raid1) degraded 1/2", Critical: true}, {Zh: "sda: 温度 86°C", En: "sda: temperature 86°C"}}}
-	if n := renderNotice("hardware", []AlertEvent{hw}, true, time.UTC, "P", at); !strings.Contains(n.Text, "【硬件告警】a\n严重：md0 (raid1) 降级 1/2\n注意：sda: 温度 86°C") {
+	hw := AlertEvent{Kind: "hardware", Server: "a", Issues: []AlertIssue{{Zh: "md0（raid1）降级 1/2", En: "md0 (raid1) degraded 1/2", Critical: true}, {Zh: "sda：温度 86°C", En: "sda: temperature 86°C"}}}
+	if n := renderNotice("hardware", []AlertEvent{hw}, true, time.UTC, "P", at); !strings.Contains(n.Text, "【硬件告警】a\n严重：md0（raid1）降级 1/2\n注意：sda：温度 86°C") {
 		t.Fatalf("zh hardware:\n%s", n.Text)
 	}
 	hw2 := hw
@@ -907,7 +907,7 @@ func TestHealthKeysOfDisksBehindAController(t *testing.T) {
 	}
 	// Two controllers: the text says which one each disk is behind.
 	joined := strings.Join(r.Issues, "|")
-	for _, s := range []string{"megaraid,0 · /dev/bus/6: 温度 70°C", "megaraid,0 · /dev/bus/7: 温度 70°C", "megaraid,1 · /dev/bus/6: 温度 70°C"} {
+	for _, s := range []string{"megaraid,0 · /dev/bus/6：温度 70°C", "megaraid,0 · /dev/bus/7：温度 70°C", "megaraid,1 · /dev/bus/6：温度 70°C"} {
 		if !strings.Contains(joined, s) {
 			t.Fatalf("no %q in %v", s, r.Issues)
 		}

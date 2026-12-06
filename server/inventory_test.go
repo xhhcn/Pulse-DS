@@ -7,17 +7,47 @@ func TestCacheText(t *testing.T) {
 		size string
 		n    int
 		want string
+		zh   string
 	}{
-		{"8192K", 0, "8 MiB"},
-		{"8192K", 1, "8 MiB"},
-		{"28160K", 1, "27.5 MiB"},
-		{"16384K", 8, "128 MiB (8 × 16 MiB)"},
-		{"32768K", 2, "64 MiB (2 × 32 MiB)"},
-		{"512K", 0, "512 KiB"},
-		{"odd", 2, "odd"},
+		{"8192K", 0, "8 MiB", "8 MiB"},
+		{"8192K", 1, "8 MiB", "8 MiB"},
+		{"28160K", 1, "27.5 MiB", "27.5 MiB"},
+		{"16384K", 8, "128 MiB (8 × 16 MiB)", "128 MiB（8 × 16 MiB）"},
+		{"32768K", 2, "64 MiB (2 × 32 MiB)", "64 MiB（2 × 32 MiB）"},
+		{"512K", 0, "512 KiB", "512 KiB"},
+		{"odd", 2, "odd", "odd"},
 	} {
-		if got := cacheText(c.size, c.n); got != c.want {
-			t.Errorf("cacheText(%q, %d) = %q, want %q", c.size, c.n, got, c.want)
+		if got := cacheText(c.size, c.n, false); got != c.want {
+			t.Errorf("cacheText(%q, %d, en) = %q, want %q", c.size, c.n, got, c.want)
+		}
+		if got := cacheText(c.size, c.n, true); got != c.zh {
+			t.Errorf("cacheText(%q, %d, zh) = %q, want %q", c.size, c.n, got, c.zh)
+		}
+	}
+}
+
+func TestBIOSText(t *testing.T) {
+	for _, c := range []struct{ in, en, zh string }{
+		// Linux agents: SMBIOS's month-first date.
+		{"2.4 (04/12/2022)", "2.4 (2022-04-12)", "2.4（2022-04-12）"},
+		{"U54 v2.16 (03/01/2024)", "U54 v2.16 (2024-03-01)", "U54 v2.16（2024-03-01）"},
+		{"S1200SP.86B.03.01.0042 (10/26/2018)", "S1200SP.86B.03.01.0042 (2018-10-26)", "S1200SP.86B.03.01.0042（2018-10-26）"},
+		{"P89 (1/5/2021)", "P89 (2021-01-05)", "P89（2021-01-05）"},
+		// Windows agents: already year first.
+		{"F.42 (2022-04-12)", "F.42 (2022-04-12)", "F.42（2022-04-12）"},
+		// Kept as reported: no date, a two-digit year, no such month, other notes.
+		{"2.4", "2.4", "2.4"},
+		{"iBoot-11881.140.96", "iBoot-11881.140.96", "iBoot-11881.140.96"},
+		{"1.0 (04/12/22)", "1.0 (04/12/22)", "1.0 (04/12/22)"},
+		{"1.0 (13/01/2022)", "1.0 (13/01/2022)", "1.0 (13/01/2022)"},
+		{"1.0 (Beta)", "1.0 (Beta)", "1.0 (Beta)"},
+		{"(04/12/2022)", "(04/12/2022)", "(04/12/2022)"},
+	} {
+		if got := biosText(c.in, false); got != c.en {
+			t.Errorf("biosText(%q, en) = %q, want %q", c.in, got, c.en)
+		}
+		if got := biosText(c.in, true); got != c.zh {
+			t.Errorf("biosText(%q, zh) = %q, want %q", c.in, got, c.zh)
 		}
 	}
 }

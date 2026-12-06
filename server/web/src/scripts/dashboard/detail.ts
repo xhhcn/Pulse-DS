@@ -3,7 +3,7 @@
  * live patching while open, keyboard navigation and hash deep-links.
  */
 import { esc, attr, copyText, flashCopied, sepsHtml, sepsText } from '../core/dom';
-import { bytes, capacityPair, dateTime, relativeAgo, speedMiB, uptimeLong } from '../core/format';
+import { bytes, capacityPair, fullStamp, relativeAgo, speedMiB, uptimeLong } from '../core/format';
 import { icon } from '../core/icons';
 import { applyI18n, getLang, t } from '../core/i18n';
 import { Modal, topModal } from '../core/modal';
@@ -60,7 +60,7 @@ function updatedHtml(iso: string, zh: boolean): string {
   const forms = [0, 59e3, 3599e3, 86399e3, 999 * 86400e3].map((ms) => relativeAgo(new Date(now - ms).toISOString(), zh));
   const text = (ago: string) => esc(t('detail.updated', { t: ago }));
   const at = new Date(iso);
-  return `<span class="meta-steady"${isNaN(at.getTime()) ? '' : ` title="${attr(dateTime(at))}"`}><span>${text(relativeAgo(iso, zh))}</span>${forms
+  return `<span class="meta-steady"${isNaN(at.getTime()) ? '' : ` title="${attr(fullStamp(at))}"`}><span>${text(relativeAgo(iso, zh))}</span>${forms
     .map((f) => `<span aria-hidden="true">${text(f)}</span>`)
     .join('')}</span>`;
 }

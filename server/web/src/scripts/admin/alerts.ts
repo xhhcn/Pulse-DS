@@ -7,7 +7,7 @@ import { getLang, t } from '../core/i18n';
 import { attr, esc } from '../core/dom';
 import { HttpError, errorText, getJSON, redirectToLogin, sendJSON } from '../core/api';
 import { icon } from '../core/icons';
-import { dateTime } from '../core/format';
+import { fullStamp, utcOffset } from '../core/format';
 import type { Modal } from '../core/modal';
 
 /* ------------------------------------------------------------------ */
@@ -557,7 +557,7 @@ function eventRow(ev: AlertEvent, zh: boolean): string {
   const when = new Date(ev.time);
   const errors = (ev.errors || []).length ? `<div class="ev-errors ${ev.delivery === 'failed' ? 'is-crit' : 'is-warn'}">${ev.errors!.map((e) => esc(e)).join('<br>')}</div>` : '';
   return `<li class="ev-row">
-    <div class="ev-time" title="${attr(dateTime(when))}">${esc(shortTime(when))}</div>
+    <div class="ev-time" title="${attr(fullStamp(when))}">${esc(shortTime(when))}</div>
     <div class="ev-server">${esc(ev.server || ev.server_id)}</div>
     <div class="ev-kind"><span class="ev-dot is-${severity(ev)}" aria-hidden="true"></span><span>${esc(t(`events.kind.${ev.kind}`))}</span></div>
     <div class="ev-detail">${detailHtml(ev, zh)}${errors}</div>
@@ -615,8 +615,14 @@ export function setupEvents(modal: Modal): void {
   el('events-more').addEventListener('click', () => loadEvents(false));
 }
 
+/** The log's description, with the zone its times are in (named, as the alert settings name it). */
+function eventsSub(): void {
+  el('events-sub').textContent = t('events.sub', { z: browserZone() || utcOffset(new Date()) });
+}
+
 export async function openEvents(): Promise<void> {
   if (!evModal) return;
+  eventsSub();
   evShown = [];
   evOldest = 0;
   el('events-frame').classList.add('is-empty');
@@ -632,5 +638,6 @@ export async function openEvents(): Promise<void> {
 
 /** The open log in the page's language again. */
 export function relabelEvents(): void {
+  eventsSub();
   if (evModal?.isOpen && evShown.length) paintEvents(evMore);
 }

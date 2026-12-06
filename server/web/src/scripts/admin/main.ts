@@ -706,7 +706,7 @@ function openEdit(s: any): void {
   const form = document.getElementById('edit-form') as HTMLFormElement;
   (form.elements.namedItem('id') as HTMLInputElement).value = String(s.id);
   (form.elements.namedItem('name') as HTMLInputElement).value = s.name || '';
-  (form.elements.namedItem('tags') as HTMLInputElement).value = Array.isArray(s.tags) ? s.tags.join(', ') : '';
+  (form.elements.namedItem('tags') as HTMLInputElement).value = Array.isArray(s.tags) ? s.tags.join(getLang() === 'zh' ? '，' : ', ') : '';
   (form.elements.namedItem('show_on_home') as HTMLInputElement).checked = s.hide_on_home !== true;
   (form.elements.namedItem('show_tcping') as HTMLInputElement).checked = s.hide_tcping !== true;
   (form.elements.namedItem('send_alerts') as HTMLInputElement).checked = s.mute_alerts !== true;
@@ -732,7 +732,9 @@ function setupEdit(): void {
       fieldError(nameInput, 'edit-name-error', t('admin.form.nameRequired'));
       return;
     }
-    const tags = tagsRaw.split(',').map((x) => x.trim()).filter(Boolean);
+    // Commas as either keyboard types them, and 、: a Chinese input method
+    // gives 「，」, which would otherwise make 「生产，数据库」 one tag.
+    const tags = tagsRaw.split(/[,，、]/).map((x) => x.trim()).filter(Boolean);
     busy(form, true);
     try {
       await sendJSON('POST', '/api/metrics', {

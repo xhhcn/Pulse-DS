@@ -76,7 +76,7 @@ func TestEvaluateHealthVerdicts(t *testing.T) {
 		t.Fatalf("critical count: got %d of %d", r.Critical, len(issues))
 	}
 	joined := strings.Join(issues, "\n")
-	for _, want := range []string{"S.M.A.R.T. 整体健康检查未通过", "md1 (raid5) 降级 3/4", "重建 12.5%", "不可纠正错误 2", "tank 降级", "未更新", "电源 PS2 Status: Presence detected, Failure detected", "电压 12V: 10.9 V"} {
+	for _, want := range []string{"S.M.A.R.T. 整体健康检查未通过", "md1（raid5）降级 3/4", "重建 12.5%", "不可纠正错误 2", "tank 降级", "未更新", "电源 PS2 Status：Presence detected, Failure detected", "电压 12V：10.9 V"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("issue list missing %q:\n%s", want, joined)
 		}
@@ -315,7 +315,7 @@ func TestSensorTemperatureRules(t *testing.T) {
 		}
 	}
 	joined := strings.Join(r.Issues, "\n")
-	if !strings.Contains(joined, "温度 CPU Temp: 92°C") || !strings.Contains(strings.Join(r.IssuesEN, "\n"), "Temperature CPU Temp: 92°C") {
+	if !strings.Contains(joined, "温度 CPU Temp：92°C") || !strings.Contains(strings.Join(r.IssuesEN, "\n"), "Temperature CPU Temp: 92°C") {
 		t.Errorf("BMC reading without its unit: %v / %v", r.Issues, r.IssuesEN)
 	}
 	if len(r.Issues) != 4 {
@@ -367,6 +367,44 @@ func TestFanStoppedOnlyOnceItTurned(t *testing.T) {
 }
 
 // Only a recovery rebuilds a member: the monthly check, a resync and a
+// Issue texts follow their language's punctuation, as the hardware tab does:
+// full-width brackets and colon in Chinese with no space around them, a space
+// between a bare Latin name and the Chinese after it; English keeps its own.
+func TestIssuePunctuationFollowsLanguage(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now,
+		Disks: []DiskHardware{
+			{Device: "sda", Model: "WDC WD4000FYYZ", Type: "hdd", Reallocated: i64(5)},
+			{Device: "sdb", Type: "hdd", TempC: f64(70)},
+		},
+		RAID: []RAIDArray{
+			{Name: "md1", Level: "raid1", State: "active", DisksTotal: 2, DisksActive: 1, Degraded: true},
+			{Name: "md9", State: "active", DisksTotal: 2, DisksActive: 1, Degraded: true},
+		},
+	}
+	r := evaluateHealth(hw, now)
+	want := map[string]string{
+		"sda（WDC WD4000FYYZ）：重映射扇区 5": "sda (WDC WD4000FYYZ): 5 reallocated sectors",
+		"sdb：温度 70°C":                 "sdb: temperature 70°C",
+		"md1（raid1）降级 1/2":            "md1 (raid1) degraded 1/2",
+		"md9 降级 1/2":                  "md9 degraded 1/2",
+	}
+	if len(r.Issues) != len(want) {
+		t.Fatalf("issues %q", r.Issues)
+	}
+	for i, zh := range r.Issues {
+		en, ok := want[zh]
+		if !ok || r.IssuesEN[i] != en {
+			t.Errorf("issue %d: %q / %q", i, zh, r.IssuesEN[i])
+		}
+		for _, bad := range []string{": ", " (", " （", "： ", "） "} {
+			if strings.Contains(zh, bad) {
+				t.Errorf("%q in the Chinese %q", bad, zh)
+			}
+		}
+	}
+}
+
 // reshape are routine and raise nothing. Agents before 1.1.1 say nothing of
 // the kind, and their progress stays a rebuild.
 func TestRAIDSyncKinds(t *testing.T) {
@@ -378,7 +416,7 @@ func TestRAIDSyncKinds(t *testing.T) {
 	}{
 		{"check", false, ""}, {"resync", false, ""}, {"reshape", false, ""},
 		{"recovery", false, "md0 正在重建 12.5%"}, {"", false, "md0 正在重建 12.5%"},
-		{"recovery", true, "md0 (raid1) 降级 1/2，重建 12.5%"},
+		{"recovery", true, "md0（raid1）降级 1/2，重建 12.5%"},
 	} {
 		arr := RAIDArray{Name: "md0", Level: "raid1", State: "active", DisksTotal: 2, DisksActive: 2, RebuildPct: f64(12.5), Sync: c.sync}
 		if c.degraded {
@@ -491,7 +529,7 @@ func TestBMCVerdicts(t *testing.T) {
 		}
 	}
 	joined := strings.Join(r.Issues, "\n")
-	for _, s := range []string{"温度 CPU Temp: 92°C", "风扇 FAN2: 300 RPM", "部件 Drive 0: Drive Present, Drive Fault", "电源 PS2 Status: Presence detected, Power Supply AC lost"} {
+	for _, s := range []string{"温度 CPU Temp：92°C", "风扇 FAN2：300 RPM", "部件 Drive 0：Drive Present, Drive Fault", "电源 PS2 Status：Presence detected, Power Supply AC lost"} {
 		if !strings.Contains(joined, s) {
 			t.Errorf("missing %q in %v", s, r.Issues)
 		}
@@ -532,7 +570,7 @@ func TestSSDWearPastRatedEndurance(t *testing.T) {
 	}}
 	r := evaluateHealth(hw, now)
 	joined := strings.Join(r.Issues, "\n")
-	if !strings.Contains(joined, "nvme0n1: SSD 剩余寿命仅 8%") || !strings.Contains(joined, "sdc: SSD 已超出额定写入寿命（已用 120%）") {
+	if !strings.Contains(joined, "nvme0n1：SSD 剩余寿命仅 8%") || !strings.Contains(joined, "sdc：SSD 已超出额定写入寿命（已用 120%）") {
 		t.Fatalf("%v", r.Issues)
 	}
 	if !strings.Contains(strings.Join(r.IssuesEN, "\n"), "sdc: SSD past its rated endurance (120% used)") {
@@ -562,14 +600,14 @@ func TestRAIDPassthroughVerdicts(t *testing.T) {
 	if r.Level != HealthWarn || len(r.Issues) != 1 || r.Marks["disks/1/smart"] != "warn" || len(r.Marks) != 1 {
 		t.Fatalf("one disk not answering: %s %v %v", r.Level, r.Issues, r.Marks)
 	}
-	if r.Issues[0] != "megaraid,1 (ST4000NM0035): 经控制器读取 S.M.A.R.T. 无应答" || r.IssuesEN[0] != "megaraid,1 (ST4000NM0035): no S.M.A.R.T. answer through the controller" || r.Keys[0] != "disk:/dev/bus/0:megaraid,1:no-answer" {
+	if r.Issues[0] != "megaraid,1（ST4000NM0035）：经控制器读取 S.M.A.R.T. 无应答" || r.IssuesEN[0] != "megaraid,1 (ST4000NM0035): no S.M.A.R.T. answer through the controller" || r.Keys[0] != "disk:/dev/bus/0:megaraid,1:no-answer" {
 		t.Fatalf("issue %q / %q, key %q", r.Issues[0], r.IssuesEN[0], r.Keys[0])
 	}
 
 	// Two controllers: the disk's name says which one it is behind.
 	hw.Controllers = append(hw.Controllers, ctl("/dev/bus/6", "ok"))
 	hw.Disks = append(hw.Disks, disk("megaraid,1", "/dev/bus/6", "passed"))
-	if r := evaluateHealth(hw, now); len(r.Issues) != 1 || !strings.HasPrefix(r.Issues[0], "megaraid,1 · /dev/bus/0 (ST4000NM0035): ") {
+	if r := evaluateHealth(hw, now); len(r.Issues) != 1 || !strings.HasPrefix(r.Issues[0], "megaraid,1 · /dev/bus/0（ST4000NM0035）：") {
 		t.Fatalf("two controllers: %v", r.Issues)
 	}
 
@@ -591,7 +629,7 @@ func TestRAIDPassthroughVerdicts(t *testing.T) {
 		}
 	}
 	joined := strings.Join(r.Issues, "\n")
-	for _, s := range []string{"megaraid,0 · /dev/bus/0 (ST4000NM0035): S.M.A.R.T. 整体健康检查未通过", "PERC H730P Mini (/dev/bus/0): 超过 1 小时未读到其后的物理盘", "megaraid,1 · /dev/bus/6 (ST4000NM0035): 经控制器读取 S.M.A.R.T. 无应答"} {
+	for _, s := range []string{"megaraid,0 · /dev/bus/0（ST4000NM0035）：S.M.A.R.T. 整体健康检查未通过", "PERC H730P Mini（/dev/bus/0）：超过 1 小时未读到其后的物理盘", "megaraid,1 · /dev/bus/6（ST4000NM0035）：经控制器读取 S.M.A.R.T. 无应答"} {
 		if !strings.Contains(joined, s) {
 			t.Errorf("missing %q in\n%s", s, joined)
 		}

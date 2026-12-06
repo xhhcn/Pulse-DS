@@ -1,6 +1,6 @@
 /** Hardware tab + issue list + system summary for the detail dialog. */
 import { esc, attr, sepsHtml, sepsText } from '../core/dom';
-import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, hours, int, linkSpeed, num, plainInt, speedMB, temp, timeHMS } from '../core/format';
+import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, fullStamp, hours, int, linkSpeed, num, plainInt, speedMB, stampText, temp } from '../core/format';
 import { icon, locationTitle } from '../core/icons';
 import { getLang, t, tn } from '../core/i18n';
 import { fillClass } from './row';
@@ -116,6 +116,26 @@ function cacheText(size: string, instances: number): string {
   if (kib == null) return size;
   const each = kibText(kib);
   return instances > 1 ? t('hw.l3parts', { total: kibText(kib * instances), n: instances, each }) : each;
+}
+
+/**
+ * The BIOS as the agent sends it, "version (date)", with the date year first
+ * and in the language's brackets: SMBIOS writes it month first
+ * ("04/12/2022"), which most of the world reads as 4 December; Windows
+ * agents already send "2022-04-12". Anything else, a two-digit year
+ * included, is shown as reported. The inventory export writes it the same.
+ */
+function biosText(raw: string, zh: boolean): string {
+  const m = /^(.*\S)\s+\((?:(\d{1,2})\/(\d{1,2})\/(\d{4})|(\d{4}-\d{2}-\d{2}))\)$/.exec(raw);
+  if (!m) return raw;
+  let date = m[5];
+  if (!date) {
+    const mo = Number(m[2]);
+    const day = Number(m[3]);
+    if (mo < 1 || mo > 12 || day < 1 || day > 31) return raw;
+    date = `${m[4]}-${String(mo).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+  return zh ? `${m[1]}（${date}）` : `${m[1]} (${date})`;
 }
 
 function ghz(mhz: number): string {
@@ -331,7 +351,8 @@ function sensorLabel(sn: any): string {
     }
     case 'k10temp':
     case 'zenpower':
-      return label === 'Tctl' || label === 'Tdie' ? `CPU (${label})` : label;
+      if (label !== 'Tctl' && label !== 'Tdie') return label;
+      return getLang() === 'zh' ? `CPU（${label}）` : `CPU (${label})`;
     case 'thermal':
       return label === 'x86_pkg_temp' ? 'CPU package' : label.replace(/[-_]thermal$/i, '').replace(/^cpu$/i, 'CPU').replace(/^soc$/i, 'SoC');
     case 'acpitz':
@@ -795,7 +816,7 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     if (sy.serial) rows.push([t('detail.serial'), `<span class="mono">${esc(sy.serial)}</span>`]);
     // Boards that carry the same name as the product (Intel server boards) add nothing.
     if (sy.board && sy.board !== sy.product) rows.push([t('detail.board'), esc(sy.board)]);
-    if (sy.bios) rows.push([t('hw.firmware'), esc(sy.bios)]);
+    if (sy.bios) rows.push([t('hw.firmware'), esc(biosText(String(sy.bios), getLang() === 'zh'))]);
     if (Array.isArray(sy.display_adapters) && sy.display_adapters.length) {
       const names = sy.display_adapters.map((n: string) => (/aspeed|matrox/i.test(n) ? `${esc(n)}<span class="t-3">${esc(t('hw.onboard'))}</span>` : esc(n)));
       rows.push([t('hw.graphics'), sepsHtml(names)]);
@@ -805,7 +826,9 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     if (s.agentVersion) rows.push([t('detail.agent'), esc(s.agentVersion)]);
     if (hw.collected_at) {
       const d = new Date(hw.collected_at);
-      if (!isNaN(d.getTime())) rows.push([t('detail.hwCollected'), esc(timeHMS(d))]);
+      // The date too once it is not today: an offline host's last inventory
+      // can be days old, and a bare "04:48:42" would read as this morning.
+      if (!isNaN(d.getTime())) rows.push([t('detail.hwCollected'), `<span title="${attr(fullStamp(d))}">${esc(stampText(d))}</span>`]);
     }
     if (rows.length) out.push(section('hw.system', 'info', 0, kv(rows)));
   }
