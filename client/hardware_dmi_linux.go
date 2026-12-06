@@ -37,6 +37,7 @@ func collectDIMMs() []DIMMInfo {
 			out = append(out, d)
 		}
 	}
+	nameDIMMSlots(out)
 	return out
 }
 
@@ -98,6 +99,7 @@ func parseDMIMemoryDevice(raw []byte) (DIMMInfo, bool) {
 	totalWidth, dataWidth := u16(0x08), u16(0x0A)
 	d.ECC = totalWidth != 0 && totalWidth != 0xFFFF && dataWidth != 0 && dataWidth != 0xFFFF && totalWidth > dataWidth
 	d.Locator = str(raw[0x10])
+	d.bank = str(raw[0x11])
 	if t, ok := dmiMemoryTypes[raw[0x12]]; ok {
 		d.Type = t
 	}

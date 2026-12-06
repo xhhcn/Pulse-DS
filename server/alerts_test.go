@@ -740,12 +740,19 @@ func TestAdminInventoryCSV(t *testing.T) {
 	store := newTestStore(t)
 	withAdminToken(t)
 	hours := int64(12000)
+	checkPct := 40.0
 	m := SystemMetric{ID: "1", Name: "fra-db-01", Location: "DE", OS: "Debian 13", AgentVersion: "1.1.0", VirtualizationType: "DS", UpdatedAt: alertT0,
 		Hardware: &HardwareInfo{
 			System: &SystemHardware{Vendor: "Supermicro", Product: "SYS-5019S", Serial: "S123", Board: "X11SSL-F", BIOS: "2.4"},
-			CPU:    &CPUHardware{Sockets: 1, Cores: 4, Threads: 8, Model: "Intel Xeon E3-1230 v6", MaxMHz: 3900},
+			CPU:    &CPUHardware{Sockets: 1, Cores: 4, Threads: 8, Model: "Intel Xeon E3-1230 v6", MaxMHz: 3900, L3Cache: "8192K"},
 			Memory: &MemoryHardware{TotalBytes: 32 << 30, ECCSupported: true, DIMMs: []DIMMInfo{{Locator: "DIMMA1", SizeBytes: 16 << 30, Type: "DDR4", SpeedMTs: 2400, Manufacturer: "Samsung", PartNumber: "M391A2K43BB1", ECC: true, Rank: 2}}},
-			Disks:  []DiskHardware{{Device: "sda", Model: "=HYPERLINK(\"x\")", Serial: "WD-123", Type: "hdd", SizeBytes: 4e12, SMARTStatus: "passed", PowerOnHours: &hours}},
+			Disks:  []DiskHardware{{Device: "sda", Model: "=HYPERLINK(\"x\")", Serial: "WD-123", Firmware: "81.00A81", Type: "hdd", SizeBytes: 4e12, SMARTStatus: "passed", PowerOnHours: &hours}},
+			RAID:   []RAIDArray{{Name: "md0", Level: "raid1", State: "active", DisksTotal: 2, DisksActive: 2, RebuildPct: &checkPct, Sync: "check"}},
+			ZFS:    []ZFSPool{{Name: "rpool", State: "ONLINE", Layout: "mirror", DevicesTotal: 2, DevicesOnline: 2, SizeBytes: 1992864825344, AllocBytes: 1593123456789, CapPct: 79}},
+			Network: []NetInterface{
+				{Name: "eno1", Model: "Intel I210 Gigabit Network Connection", MAC: "0c:c4:7a:00:00:01", SpeedMbps: 2500, Duplex: "full", OperState: "up", AdminState: "up"},
+				{Name: "eno2", SpeedMbps: -1, Duplex: "unknown", OperState: "down", AdminState: "down"},
+			},
 		}}
 	if err := store.Upsert(m); err != nil {
 		t.Fatal(err)
@@ -758,9 +765,13 @@ func TestAdminInventoryCSV(t *testing.T) {
 	}
 	for _, want := range []string{
 		"fra-db-01,1,DE,整机,,Supermicro SYS-5019S,S123,主板 X11SSL-F · BIOS 2.4,",
-		"fra-db-01,1,DE,CPU,,Intel Xeon E3-1230 v6,,1 路 · 4 核 · 8 线程 · 最高 3.9 GHz,",
+		"fra-db-01,1,DE,CPU,,Intel Xeon E3-1230 v6,,1 路 · 4 核 · 8 线程 · 最高 3.9 GHz · L3 8 MiB,",
 		"fra-db-01,1,DE,内存条,DIMMA1,Samsung M391A2K43BB1,,16 GiB · DDR4 · 2400 MT/s · ECC · 2R,",
-		`fra-db-01,1,DE,磁盘,sda,"'=HYPERLINK(""x"")",WD-123,4 TB · HDD · 通电 12000 小时,S.M.A.R.T. 通过`,
+		`fra-db-01,1,DE,磁盘,sda,"'=HYPERLINK(""x"")",WD-123,4 TB · HDD · 固件 81.00A81 · 通电 12000 小时,S.M.A.R.T. 通过`,
+		"fra-db-01,1,DE,阵列,md0,raid1,,2/2 块盘在线,正常，校验中 40%",
+		"fra-db-01,1,DE,ZFS 池,rpool,mirror,,2/2 块盘在线 · 1.8 TiB，已用 79%,ONLINE",
+		"fra-db-01,1,DE,网卡,eno1,Intel I210 Gigabit Network Connection,,2.5 Gbps · 全双工 · MAC 0c:c4:7a:00:00:01,已连接",
+		"fra-db-01,1,DE,网卡,eno2,,,,未启用",
 		"fra-db-01,1,DE,探针,,Pulse-DS,,1.1.0,",
 	} {
 		if !strings.Contains(out, want+"\r\n") {

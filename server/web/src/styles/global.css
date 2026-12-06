@@ -669,7 +669,6 @@ html.kb .switch input:focus-visible + span {
 .pill-sm {
   padding: 2px 6px;
 }
-.pill-neutral { background: var(--chip); }
 .pill-ok { color: var(--ok); background: var(--ok-tint); }
 .pill-warn { color: var(--warn); background: var(--warn-tint); }
 .pill-crit { color: var(--crit); background: var(--crit-tint); }

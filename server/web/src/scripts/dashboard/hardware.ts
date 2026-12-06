@@ -10,6 +10,28 @@ function pill(kind: 'ok' | 'warn' | 'crit' | 'unknown' | 'info', text: string): 
   return `<span class="pill pill-sm pill-${kind}">${esc(text)}</span>`;
 }
 
+type Level = 'warn' | 'crit' | '';
+
+/**
+ * The server's verdict on one reading (HardwareInfo.Marks, "disks/0/temp"):
+ * whether an issue is about it and how serious. The tab colours a value by
+ * that and nothing else, so it never looks more or less alarming than the
+ * issue list says it is.
+ */
+function markOf(hw: any, path: string): Level {
+  const v = hw?.marks?.[path];
+  return v === 'crit' || v === 'warn' ? v : '';
+}
+
+function worst(...ls: Level[]): Level {
+  return ls.includes('crit') ? 'crit' : ls.includes('warn') ? 'warn' : '';
+}
+
+/** Text colour for a judged reading. */
+function toneCls(l: Level): string {
+  return l === 'crit' ? 'text-[var(--crit)] font-semibold' : l === 'warn' ? 'text-[var(--warn)] font-semibold' : '';
+}
+
 function section(key: string, iconName: string, count: number, body: string): string {
   return `<section class="mb-6 last:mb-0"><h3 class="section-title">${icon(iconName, 14)}<span>${esc(t(key))}</span>${count ? `<span class="n">${count}</span>` : ''}</h3>${body}</section>`;
 }
@@ -40,20 +62,48 @@ export function syncScrollHints(root: ParentNode): void {
   root.querySelectorAll<HTMLElement>('.dtable-scroll').forEach(updateScrollHint);
 }
 
+/** Read / write: "41.2 / 12.5 MB/s" when both share a unit, as the IOPS under them are written. */
+function ratePair(read: string, write: string): string {
+  const r = read.match(/^(\S+) (\S+)$/);
+  const w = write.match(/^(\S+) (\S+)$/);
+  if (r && w && r[2] === w[2]) return `${esc(r[1])} <span class="t-3">/</span> ${esc(w[1])} ${esc(r[2])}`;
+  return `${esc(read)} <span class="t-3">/</span> ${esc(write)}`;
+}
+
 function miniBar(v: number, width = 72): string {
   const p = Math.max(0, Math.min(100, Number(v) || 0));
   return `<span class="inline-flex items-center gap-2"><span class="meter-track" style="width:${width}px;max-width:${width}px"><span class="meter-fill ${fillClass(p, true)}" style="width:${p.toFixed(0)}%"></span></span><span>${p.toFixed(1)}%</span></span>`;
 }
 
 
-function cacheSize(v: string): string {
+/** A cache size as agents report it ("8192K") in KiB; null when unreadable. */
+function cacheKiB(v: string): number | null {
   const m = v.match(/^([\d.]+)\s*([KMG])?/i);
-  if (!m) return v;
-  let n = Number(m[1]);
-  let u = (m[2] || 'K').toUpperCase();
-  if (u === 'K' && n >= 1024) { n = n / 1024; u = 'M'; }
-  if (u === 'M' && n >= 1024) { n = n / 1024; u = 'G'; }
-  return `${Number.isInteger(n) ? n : n.toFixed(1)} ${u}iB`;
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const u = (m[2] || 'K').toUpperCase();
+  return u === 'G' ? n * 1048576 : u === 'M' ? n * 1024 : n;
+}
+
+function kibText(kib: number): string {
+  let n = kib;
+  let u = 'KiB';
+  if (n >= 1024) { n /= 1024; u = 'MiB'; }
+  if (n >= 1024) { n /= 1024; u = 'GiB'; }
+  return `${Number.isInteger(n) ? n : n.toFixed(1)} ${u}`;
+}
+
+/**
+ * The L3 cache: "8 MiB", or the total with its parts where there are several
+ * ("128 MiB (8 × 16 MiB)": one per socket on Intel, per CCX or CCD on AMD).
+ * Agents before 1.1.1 report the first one only, and no count.
+ */
+function cacheText(size: string, instances: number): string {
+  const kib = cacheKiB(size);
+  if (kib == null) return size;
+  const each = kibText(kib);
+  return instances > 1 ? t('hw.l3parts', { total: kibText(kib * instances), n: instances, each }) : each;
 }
 
 function ghz(mhz: number): string {
@@ -231,15 +281,9 @@ const DIMMS_SHOWN = 8;
 const GENERIC_TEMP_CHIPS = new Set(['acpitz', 'thermal', 'acpi']);
 const DRIVE_TEMP_CHIPS = new Set(['nvme', 'drivetemp']);
 
+/** A reading's colour: the server's verdict on it (renderSensors puts it in _lv). */
 function sensorTone(sn: any): string {
-  if (sn.status === 'cr' || sn.status === 'nr') return 'is-crit';
-  if (sn.status === 'nc') return 'is-warn';
-  if (sn.kind === 'temp') {
-    if (sn.crit != null && sn.value >= sn.crit) return 'is-crit';
-    if ((sn.max != null && sn.value >= sn.max) || sn.value >= 85) return 'is-warn';
-  } else if (sn.kind === 'fan' && sn.value === 0) return 'is-warn';
-  else if (sn.kind === 'psu' && /fail|lost/i.test(String(sn.text || ''))) return 'is-crit';
-  return '';
+  return sn._lv === 'crit' ? 'is-crit' : sn._lv === 'warn' ? 'is-warn' : '';
 }
 
 /** Component name for a reading: the BMC's own label, or a readable name for a kernel driver channel. */
@@ -271,7 +315,13 @@ function sensorLabel(sn: any): string {
 
 function sensorChip(sn: any, label: string, title = ''): string {
   const val =
-    sn.kind === 'temp' ? temp(sn.value) : sn.kind === 'fan' ? `${int(sn.value)} RPM` : sn.kind === 'psu' ? esc(sn.text || '—') : `${num(sn.value, 2)} ${esc(sn.unit || '')}`;
+    sn.kind === 'temp'
+      ? temp(sn.value)
+      : sn.kind === 'fan'
+        ? `${int(sn.value)} RPM`
+        : sn.kind === 'psu' || sn.kind === 'state'
+          ? esc(sn.text || '—')
+          : `${num(sn.value, 2)} ${esc(sn.unit || '')}`;
   return `<span class="sensor ${sensorTone(sn)}${sn._dup ? ' is-dup' : ''}" title="${attr(title || label)}"><span class="truncate max-w-[180px]">${esc(label)}</span><b>${val}</b></span>`;
 }
 
@@ -299,19 +349,23 @@ function renderTemps(all: any[], open: Set<string>): string {
     const chip = String(s.chip || '');
     let label = sensorLabel(s);
     if (chip === 'nvme') label = s.label === 'Composite' ? (nvmeCount > 1 ? `NVMe ${++nvmeIdx}` : 'NVMe') : `NVMe · ${s.label}`;
+    // A reading an issue is about is never folded away, except into the
+    // merged core entry, which carries its cores' verdicts.
     const dup =
       chip !== 'ipmi' &&
-      (cores.includes(s) || // merged into one entry below
-        (chip === 'nvme' && s.label !== 'Composite') || // per-channel readings behind the composite
-        (bmc && !DRIVE_TEMP_CHIPS.has(chip)) || // the BMC already reports the component
-        (GENERIC_TEMP_CHIPS.has(chip) && specific)); // ACPI zones mirror real chips
+      (cores.includes(s)
+        ? !bmc || !s._lv // merged into one entry below, or the BMC reports the CPU
+        : !s._lv &&
+          ((chip === 'nvme' && s.label !== 'Composite') || // per-channel readings behind the composite
+            (bmc && !DRIVE_TEMP_CHIPS.has(chip)) || // the BMC already reports the component
+            (GENERIC_TEMP_CHIPS.has(chip) && specific))); // ACPI zones mirror real chips
     if (dup) hidden.push(sensorChip({ ...s, _dup: true }, label));
     else shown.push(sensorChip(s, label));
     if (!bmc && cores.length && s === cores[0]) {
       const vals = cores.map((c) => Number(c.value));
       const hi = Math.max(...vals);
       const lo = Math.min(...vals);
-      shown.push(sensorChip({ kind: 'temp', value: hi, max: cores[0].max, crit: cores[0].crit }, t('hw.sensor.cores', { n: cores.length }), `${temp(lo)} – ${temp(hi)}`));
+      shown.push(sensorChip({ kind: 'temp', value: hi, _lv: worst(...cores.map((c) => c._lv as Level)) }, t('hw.sensor.cores', { n: cores.length }), `${temp(lo)} – ${temp(hi)}`));
     }
   }
   const isOpen = open.has('temp');
@@ -329,20 +383,41 @@ function renderVolts(all: any[], open: Set<string>): string {
   return sensorGroup('volt', head, isOpen ? volts.map((s) => sensorChip(s, sensorLabel(s))) : []);
 }
 
+/**
+ * Fans. A BMC lists the fans the chassis has; a board's monitoring chip lists
+ * every header, and an empty one reads 0 RPM for ever. Headers that have not
+ * been seen turning (the server's Sensor.spun) fold behind a toggle; a fan
+ * that has turned and then stopped stays in view, with its warning.
+ */
+function renderFans(all: any[], open: Set<string>): string {
+  const fans = all.filter((s) => s.kind === 'fan');
+  if (!fans.length) return '';
+  const idle = (s: any) => s.chip !== 'ipmi' && Number(s.value) === 0 && !s.spun && !s._lv;
+  const shown = fans.filter((s) => !idle(s)).map((s) => sensorChip(s, sensorLabel(s)));
+  const hidden = fans.filter(idle).map((s) => sensorChip({ ...s, _dup: true }, sensorLabel(s)));
+  const isOpen = open.has('fan');
+  const toggle = hidden.length ? sensorToggle('fan', isOpen, isOpen ? t('hw.sensor.less') : tn('hw.sensor.idleFans', hidden.length)) : '';
+  return sensorGroup('fan', '', isOpen ? [...shown, ...hidden, toggle] : [...shown, toggle]);
+}
+
 function renderSensors(hw: any, open: Set<string>): string {
-  const all: any[] = hw.sensors;
+  // Each reading carries the server's verdict on it (see markOf).
+  const all: any[] = hw.sensors.map((s: any, i: number) => ({ ...s, _lv: markOf(hw, `sensors/${i}`) }));
   const plain = (key: string, kinds: string[]) => {
     const list = all.filter((s) => kinds.includes(String(s.kind || '')));
     return list.length ? sensorGroup(key, '', list.map((s) => sensorChip(s, sensorLabel(s)))) : '';
   };
-  const known = new Set(['temp', 'fan', 'volt', 'power', 'current', 'psu']);
+  const known = new Set(['temp', 'fan', 'volt', 'power', 'current', 'psu', 'state']);
   const other = all.filter((s) => !known.has(String(s.kind || '')));
   return [
     renderTemps(all, open),
-    plain('fan', ['fan']),
+    renderFans(all, open),
     renderVolts(all, open),
     plain('power', ['power', 'current']),
     plain('psu', ['psu']),
+    // The BMC's discrete sensors (agents 1.1.1+): redundancy, and any
+    // drive slot, CPU or memory that reports trouble.
+    plain('state', ['state']),
     other.length ? `<div class="sensor-group"><div class="flex flex-wrap gap-1.5">${other.map((s) => sensorChip(s, sensorLabel(s))).join('')}</div></div>` : '',
   ].join('');
 }
@@ -376,12 +451,9 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     if (cs.base && Math.abs(cs.base - maxMhz) >= 50) rows.push([t('hw.baseFreq'), esc(ghz(cs.base))]);
     if (maxMhz) rows.push([t('hw.maxFreq'), esc(ghz(maxMhz))]);
     if (c?.mhz) rows.push([t('hw.currentFreq'), esc(ghz(Number(c.mhz)))]);
-    if (c?.l3_cache) rows.push([t('hw.l3'), esc(cacheSize(String(c.l3_cache)))]);
+    if (c?.l3_cache) rows.push([t('hw.l3'), esc(cacheText(String(c.l3_cache), Number(c.l3_instances) || 0))]);
     if (Array.isArray(hw.load) && hw.load.length >= 3) {
-      const threads = Number(c?.threads) || 0;
-      const l1 = Number(hw.load[0]) || 0;
-      const tone = threads && l1 > threads * 2 ? 'text-[var(--warn)] font-semibold' : '';
-      rows.push([t('hw.load'), `<span class="${tone} tnum">${hw.load.slice(0, 3).map((v: number) => num(v, 2)).join(' / ')}</span>`]);
+      rows.push([t('hw.load'), `<span class="${toneCls(markOf(hw, 'load'))} tnum">${hw.load.slice(0, 3).map((v: number) => num(v, 2)).join(' / ')}</span>`]);
     }
     if (rows.length) out.push(section('hw.processor', 'cpu', 0, kv(rows)));
   }
@@ -396,8 +468,18 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     if (installed) rows.push([t('hw.total'), esc(bytes(installed, true)) + (countNote ? ` <span class="t-3">· ${esc(countNote)}</span>` : '')]);
     if (m) rows.push([t('hw.col.ecc'), esc(m.ecc_supported ? t('hw.eccSupported') : t('hw.eccNot'))]);
     if (m?.ecc_supported) {
-      const cls = Number(m.ecc_uncorrectable) > 0 ? 'text-[var(--crit)] font-semibold' : Number(m.ecc_correctable) > 0 ? 'text-[var(--warn)]' : '';
-      rows.push([t('hw.eccErrors'), `<span class="${cls}">${esc(t('detail.eccCounts', { ce: int(m.ecc_correctable), ue: int(m.ecc_uncorrectable) }))}</span>`]);
+      // -1: the modules are ECC but the kernel has no error-reporting driver
+      // for this memory controller, so there are no counts to show.
+      const ce = Number(m.ecc_correctable);
+      const ue = Number(m.ecc_uncorrectable);
+      if (ce < 0 && ue < 0) rows.push([t('hw.eccErrors'), `<span class="t-3">${esc(t('detail.eccNone'))}</span>`]);
+      else {
+        const recent = Number(m.ecc_recent) || 0;
+        rows.push([
+          t('hw.eccErrors'),
+          `<span class="${toneCls(markOf(hw, 'memory/ecc'))}">${esc(t('detail.eccCounts', { ce: int(Math.max(0, ce)), ue: int(Math.max(0, ue)) }))}</span>${recent ? ` <span class="t-3">${esc(t('hw.eccRecent', { n: int(recent) }))}</span>` : ''}`,
+        ]);
+      }
     }
     let modules = '';
     if (dimms.length) {
@@ -443,7 +525,8 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
   // Storage
   if (Array.isArray(hw.disks) && hw.disks.length) {
     const detail = hw.disks.some((d: any) => d.temp_c != null || d.power_on_hours != null || d.wear_pct != null || d.reallocated != null || d.pending != null || d.media_errors != null);
-    const rows = hw.disks.map((d: any) => {
+    const rows = hw.disks.map((d: any, i: number) => {
+      const mk = (f: string) => markOf(hw, `disks/${i}/${f}`);
       const smart =
         d.smart_status === 'failed' ? pill('crit', t('hw.smart.failed')) : d.smart_status === 'passed' ? pill('ok', t('hw.smart.passed')) : pill('unknown', t('hw.smart.unknown'));
       // Life: the percentage on its own line; total written and (only when
@@ -451,37 +534,40 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
       let life = '—';
       if (d.wear_pct != null || d.written_bytes || (d.spare_avail_pct != null && d.spare_avail_pct < 100)) {
         const left = d.wear_pct != null ? Math.max(0, 100 - Number(d.wear_pct)) : null;
-        const main = left == null ? '—' : `<span class="${left < 10 ? 'text-[var(--crit)] font-semibold' : left < 20 ? 'text-[var(--warn)]' : ''}">${left.toFixed(0)}%</span>`;
+        const main = left == null ? '—' : `<span class="${toneCls(worst(mk('wear'), mk('spare')))}">${left.toFixed(0)}%</span>`;
         const sub: string[] = [];
         if (d.spare_avail_pct != null && d.spare_avail_pct < 100) sub.push(esc(t('hw.spare', { pct: num(d.spare_avail_pct, 0) })));
         if (d.written_bytes) sub.push(`${esc(bytesDecimal(d.written_bytes))} ${esc(t('hw.written'))}`);
-        life = main + (sub.length ? `<div class="t-3 text-[12px]">${sub.join(' · ')}</div>` : '');
+        life = main + (sub.length ? `<div class="t-3 text-[12px]">${sepsHtml(sub)}</div>` : '');
       }
       const sectors: string[] = [];
       if (d.media_errors) sectors.push(esc(t('hw.media', { n: int(d.media_errors) })));
       if (d.reallocated != null && d.reallocated > 0) sectors.push(esc(t('hw.realloc', { n: int(d.reallocated) })));
       if (d.pending != null && d.pending > 0) sectors.push(esc(t('hw.pending', { n: int(d.pending) })));
-      const tempV = d.temp_c != null ? Number(d.temp_c) : null;
-      const tempCls = tempV != null && tempV >= 85 ? 'text-[var(--crit)] font-semibold' : tempV != null && tempV >= 70 ? 'text-[var(--warn)]' : '';
+      // Serial and firmware: what an RMA ticket or a firmware advisory asks for.
+      const ids = [d.serial ? `<span class="mono">SN ${esc(d.serial)}</span>` : '', d.firmware ? esc(t('hw.firmwareShort', { v: d.firmware })) : ''].filter(Boolean);
+      // Every cell puts its fact first and what qualifies it underneath (the
+      // kind of drive, the serial, the IOPS), and the lists of parts wrap
+      // between parts: ten columns then fit the widest dialog.
       return [
-        `<span class="font-semibold">${esc(d.device)}</span>${d.type ? ` <span class="pill pill-sm pill-neutral">${esc(diskType(d.type))}</span>` : ''}`,
-        `<div class="wrap">${esc(d.model || '—')}</div>${d.serial ? `<div class="t-3 mono text-[12px]">SN ${esc(d.serial)}</div>` : ''}`,
+        `<span class="font-semibold">${esc(d.device)}</span>${d.type ? `<div class="t-3 text-[12px]">${esc(diskType(d.type))}</div>` : ''}`,
+        `<div class="wrap">${esc(d.model || '—')}</div>${ids.length ? `<div class="t-3 text-[12px]">${sepsHtml(ids)}</div>` : ''}`,
         d.size_bytes ? esc(bytesDecimal(d.size_bytes)) : '—',
         smart,
         ...(detail
           ? [
-              `<span class="${tempCls}">${temp(d.temp_c)}</span>`,
+              `<span class="${toneCls(mk('temp'))}">${temp(d.temp_c)}</span>`,
               d.power_on_hours != null ? esc(hours(d.power_on_hours, zh)) : '—',
               life,
               sectors.length
-                ? `<span class="${d.media_errors || (d.pending != null && d.pending > 0) ? 'text-[var(--warn)]' : ''}">${sectors.join(' · ')}</span>`
+                ? `<div class="${toneCls(worst(mk('media'), mk('realloc'), mk('pending')))}">${sepsHtml(sectors)}</div>`
                 : d.reallocated != null || d.pending != null || d.media_errors != null
                   ? '0'
                   : '—',
             ]
           : []),
-        `${num(d.read_mb_s)} / ${num(d.write_mb_s)} MB/s<div class="t-3 text-[12px]">${int(d.read_iops)} / ${int(d.write_iops)} IOPS</div>`,
-        miniBar(d.util_pct, 56),
+        `${ratePair(speedMB(d.read_mb_s), speedMB(d.write_mb_s))}<div class="t-3 text-[12px]">${int(d.read_iops)} / ${int(d.write_iops)} IOPS</div>`,
+        miniBar(d.util_pct, 48),
       ];
     });
     const head = [t('hw.col.device'), t('hw.col.model'), t('hw.col.size'), t('hw.col.smart'), ...(detail ? [t('hw.col.temp'), t('hw.col.hours'), t('hw.col.life'), t('hw.col.sectors')] : []), t('hw.col.io'), t('hw.col.util')];
@@ -505,26 +591,50 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
 
   const raidRows: string[][] = [];
   (Array.isArray(hw.raid) ? hw.raid : []).forEach((r: any) => {
-    const state = r.degraded ? pill('crit', t('hw.degraded')) : pill('ok', t('hw.healthy'));
-    const rebuild = r.rebuild_pct != null ? ' ' + pill('warn', t('hw.rebuilding', { pct: num(r.rebuild_pct) })) : '';
+    const inactive = String(r.state || '').toLowerCase() === 'inactive';
+    const degraded = r.degraded || (Number(r.disks_total) > 0 && Number(r.disks_active) < Number(r.disks_total));
+    const state = inactive ? pill('crit', t('hw.inactive')) : degraded ? pill('crit', t('hw.degraded')) : pill('ok', t('hw.healthy'));
+    // What the progress belongs to (agents 1.1.1+): only a recovery rebuilds
+    // a member; the monthly check, a resync and a reshape are routine.
+    let op = '';
+    if (r.rebuild_pct != null) {
+      const pct = num(r.rebuild_pct);
+      const sync = String(r.sync || '');
+      op =
+        ' ' +
+        (sync === 'check'
+          ? pill('info', t('hw.checking', { pct }))
+          : sync === 'resync'
+            ? pill('info', t('hw.resyncing', { pct }))
+            : sync === 'reshape'
+              ? pill('info', t('hw.reshaping', { pct }))
+              : pill('warn', t('hw.rebuilding', { pct })));
+    }
+    const level = String(r.level || '');
     raidRows.push([
       `<span class="font-semibold mono">${esc(r.name)}</span>`,
-      esc(r.level || 'md'),
-      `${int(r.disks_active)} / ${int(r.disks_total)}`,
-      `${state}${rebuild}${r.state ? ` <span class="t-3">${esc(r.state)}</span>` : ''}`,
+      esc(/^raid\d+$/i.test(level) ? `RAID ${level.slice(4)}` : level || 'md'),
+      Number(r.disks_total) > 0 ? `${int(r.disks_active)} / ${int(r.disks_total)}` : '<span class="t-3">—</span>',
+      `${state}${op}`,
     ]);
   });
   // A pool as an array: its layout, its disks online / in all, its state with
   // any errors and a resilver. Agents before 1.0.15 read only the name and
   // the state (and never the errors), so the members say nothing then.
-  (Array.isArray(hw.zfs) ? hw.zfs : []).forEach((z: any) => {
+  (Array.isArray(hw.zfs) ? hw.zfs : []).forEach((z: any, i: number) => {
     const ok = String(z.state || '').toUpperCase() === 'ONLINE';
+    // How full the pool is (agents 1.1.1+): a dataset's free space is the
+    // pool's, so the filesystems above cannot say it.
+    const size = Number(z.size_bytes) || 0;
+    const fill = size
+      ? `<div class="t-3 text-[12px]" title="${attr(t('hw.zfsCapTitle'))}">${esc(bytes(z.alloc_bytes))} / ${esc(bytes(size))} · <span class="${toneCls(markOf(hw, `zfs/${i}/capacity`))}">${int(z.cap_pct)}%</span></div>`
+      : '';
     const errors = Number(z.errors) || 0;
     const errorText = errors ? ` <span class="text-[var(--warn)]">${esc(tn('hw.zfsErrors', errors, { n: int(errors) }))}</span>` : '';
     // ZFS calls its rebuild a resilver (as the health issue does).
     const rebuild = z.rebuild_pct != null ? ' ' + pill('warn', t('hw.resilvering', { pct: num(z.rebuild_pct) })) : '';
     raidRows.push([
-      `<span class="font-semibold mono">${esc(z.name)}</span>`,
+      `<span class="font-semibold mono">${esc(z.name)}</span>${fill}`,
       z.layout ? `ZFS ${esc(z.layout)}` : 'ZFS',
       z.devices_total ? `${int(z.devices_online)} / ${int(z.devices_total)}` : '<span class="t-3">—</span>',
       `${pill(ok ? 'ok' : 'crit', z.state || '—')}${errorText}${rebuild}`,
@@ -534,29 +644,33 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
 
   // Network
   if (Array.isArray(hw.network) && hw.network.length) {
-    const rows = hw.network.map((n: any) => {
+    const rows = hw.network.map((n: any, i: number) => {
+      const mk = (f: string) => markOf(hw, `network/${i}/${f}`);
       const up = n.oper_state === 'up';
       const idle = n.admin_state === 'down' && !n.rx_bytes && !n.tx_bytes; // unconfigured port: no figures to show
       const errs = (Number(n.rx_errors) || 0) + (Number(n.tx_errors) || 0);
       const drops = (Number(n.rx_dropped) || 0) + (Number(n.tx_dropped) || 0);
       const recent = Number(n.err_recent) || 0;
+      // The port's controller and hardware address (agents 1.1.1+; the address only for admins).
+      const ids = [n.model ? esc(n.model) : '', n.mac ? `<span class="mono">${esc(n.mac)}</span>` : ''].filter(Boolean);
+      const link = mk('link');
       return [
-        `<span class="font-semibold mono">${esc(n.name)}</span>`,
-        `${esc(linkSpeed(n.speed_mbps))}${n.duplex && n.duplex !== 'unknown' ? ` <span class="t-3">${esc(n.duplex === 'full' ? t('hw.duplexFull') : n.duplex === 'half' ? t('hw.duplexHalf') : n.duplex)}</span>` : ''}`,
+        `<span class="font-semibold mono">${esc(n.name)}</span>${ids.length ? `<div class="t-3 text-[12px] wrap">${sepsHtml(ids)}</div>` : ''}`,
+        `<span class="${toneCls(mk('speed'))}">${esc(linkSpeed(n.speed_mbps))}</span>${n.duplex && n.duplex !== 'unknown' && up ? ` <span class="${toneCls(mk('duplex')) || 't-3'}">${esc(n.duplex === 'full' ? t('hw.duplexFull') : n.duplex === 'half' ? t('hw.duplexHalf') : n.duplex)}</span>` : ''}`,
         up
           ? pill('ok', t('hw.up'))
           : n.admin_state === 'down'
             ? pill('unknown', t('detail.linkDisabled'))
             : n.oper_state === 'unknown' || !n.oper_state
               ? pill('unknown', t('detail.linkUnknown'))
-              : pill('crit', t('detail.linkDown')),
+              : pill(link === 'crit' ? 'crit' : link ? 'warn' : 'unknown', t('detail.linkDown')),
         idle ? '—' : `<span class="t-3">↓</span> ${esc(speedMB(n.rx_mb_s))} <span class="t-3">·</span> <span class="t-3">↑</span> ${esc(speedMB(n.tx_mb_s))}`,
         idle ? '—' : `${esc(bytes(n.rx_bytes || 0))} <span class="t-3">/</span> ${esc(bytes(n.tx_bytes || 0))}`,
         // Lifetime totals are informational; what matters is growth, which the
         // server reports as err_recent (last ~20 min) and flags from 50 up.
         idle
           ? '—'
-          : `<span class="${recent >= 50 ? 'text-[var(--warn)] font-semibold' : ''}">${int(errs)}</span>${recent ? ` <span class="t-3">+${int(recent)}</span>` : ''} <span class="t-3">/</span> ${int(drops)}`,
+          : `<span class="${toneCls(mk('errors'))}">${int(errs)}</span>${recent ? ` <span class="t-3">+${int(recent)}</span>` : ''} <span class="t-3">/</span> ${int(drops)}`,
       ];
     });
     out.push(
@@ -571,11 +685,11 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
 
   // GPU (compute cards with counters)
   if (Array.isArray(hw.gpus) && hw.gpus.length) {
-    const rows = hw.gpus.map((g: any) => [
+    const rows = hw.gpus.map((g: any, i: number) => [
       `<span class="font-semibold">${esc(g.name)}</span>`,
       g.util_pct != null && (g.util_pct > 0 || g.mem_total_mb > 0) ? miniBar(g.util_pct) : '—',
       g.mem_total_mb > 0 ? `${num(g.mem_used_mb, 0)} / ${num(g.mem_total_mb, 0)} MB` : '—',
-      g.temp_c > 0 ? `<span class="${Number(g.temp_c) >= 85 ? 'text-[var(--crit)] font-semibold' : ''}">${temp(g.temp_c)}</span>` : '—',
+      g.temp_c > 0 ? `<span class="${toneCls(markOf(hw, `gpus/${i}/temp`))}">${temp(g.temp_c)}</span>` : '—',
     ]);
     out.push(section('hw.gpu', 'zap', hw.gpus.length, table([t('hw.col.device'), t('hw.col.usage'), t('hw.col.memory'), t('hw.col.temp')], rows)));
   }

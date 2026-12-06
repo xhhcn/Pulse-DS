@@ -10,7 +10,6 @@ export function pct(v: unknown, digits = 1): string {
   return clampPct(v).toFixed(digits) + '%';
 }
 
-/** Binary-prefixed bytes (KiB…), two decimals for width stability. */
 /**
  * Binary sizes with three significant digits, the same rule as the rates
  * (8.00 GiB, 62.4 GiB, 476 GiB, 2.00 TiB). `whole` keeps nominal sizes
@@ -70,14 +69,16 @@ export function speedMB(mb: unknown): string {
 /**
  * Rates with three significant digits (7.20 KB/s, 72.0 KB/s, 720 KB/s): the
  * width stays steady and nothing flickers in the hundredths on every
- * 3-second update. A value that would round to 1000 moves up a unit.
+ * 3-second update. A value that would round to 1000 moves up a unit. The
+ * units are decimal (1 KB/s = 1000 B/s), as their names say and as link
+ * speeds and disk sizes are counted; sizes in memory stay binary (KiB, GiB).
  */
 export function speedBytes(bps: number): string {
   const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
   let v = Number.isFinite(bps) && bps > 0 ? bps : 0;
   let i = 0;
   while (v >= 999.5 && i < units.length - 1) {
-    v /= 1024;
+    v /= 1000;
     i++;
   }
   const n = i === 0 || v >= 99.95 ? v.toFixed(0) : v >= 9.995 ? v.toFixed(1) : v.toFixed(2);

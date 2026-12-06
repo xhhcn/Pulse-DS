@@ -226,7 +226,7 @@ func macDisks(now time.Time) []DiskHardware {
 	out := make([]DiskHardware, 0, len(macInv.disks))
 	for _, d := range macInv.disks {
 		if cur, ok := stats[d.Device]; ok {
-			if prev, ok := hwPrevDisk[d.Device]; ok && elapsed > 0 {
+			if prev, ok := hwPrevDisk[d.Device]; ok && elapsed > 0 && cur.atLeast(prev) {
 				d.ReadIOPS = float64(cur.readIOs-prev.readIOs) / elapsed
 				d.WriteIOPS = float64(cur.writeIOs-prev.writeIOs) / elapsed
 				d.ReadMBps = float64(cur.readSectors-prev.readSectors) * 512 / 1e6 / elapsed

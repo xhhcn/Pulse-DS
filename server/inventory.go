@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -135,7 +136,7 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 			parts = append(parts, pick(zh, "最高 ", "max ")+ghz+" GHz")
 		}
 		if c.L3Cache != "" {
-			parts = append(parts, "L3 "+c.L3Cache)
+			parts = append(parts, "L3 "+cacheText(c.L3Cache, c.L3Instances))
 		}
 		cpuSpec = joinParts(parts...)
 	}
@@ -215,13 +216,14 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 			if d.WearPct != nil {
 				status = joinParts(status, pick(zh, "剩余寿命 ", "life left ")+strconv.FormatFloat(100-*d.WearPct, 'f', 0, 64)+"%")
 			}
-			rows = append(rows, invRow{cat: pick(zh, "磁盘", "Disk"), item: d.Device, model: d.Model, serial: d.Serial, spec: joinParts(size, kind, hours), status: status})
+			firmware := ""
+			if d.Firmware != "" {
+				firmware = pick(zh, "固件 ", "firmware ") + d.Firmware
+			}
+			rows = append(rows, invRow{cat: pick(zh, "磁盘", "Disk"), item: d.Device, model: d.Model, serial: d.Serial, spec: joinParts(size, kind, firmware, hours), status: status})
 		}
 		for _, a := range hw.RAID {
-			status := a.State
-			if a.Degraded || (a.DisksTotal > 0 && a.DisksActive < a.DisksTotal) {
-				status = pick(zh, "降级", "degraded")
-			}
+			status := raidStatus(a, zh)
 			spec := ""
 			if a.DisksTotal > 0 {
 				spec = pick(zh, fmt.Sprintf("%d/%d 块盘在线", a.DisksActive, a.DisksTotal), fmt.Sprintf("%d/%d disks active", a.DisksActive, a.DisksTotal))
@@ -229,16 +231,20 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 			rows = append(rows, invRow{cat: pick(zh, "阵列", "RAID"), item: a.Name, model: a.Level, spec: spec, status: status})
 		}
 		for _, z := range hw.ZFS {
-			spec := ""
+			members, size := "", ""
 			if z.DevicesTotal > 0 {
-				spec = pick(zh, fmt.Sprintf("%d/%d 块盘在线", z.DevicesOnline, z.DevicesTotal), fmt.Sprintf("%d/%d disks online", z.DevicesOnline, z.DevicesTotal))
+				members = pick(zh, fmt.Sprintf("%d/%d 块盘在线", z.DevicesOnline, z.DevicesTotal), fmt.Sprintf("%d/%d disks online", z.DevicesOnline, z.DevicesTotal))
 			}
-			rows = append(rows, invRow{cat: pick(zh, "ZFS 池", "ZFS pool"), item: z.Name, model: z.Layout, spec: spec, status: z.State})
+			if z.SizeBytes > 0 {
+				// zpool counts in powers of two (1.81T), and so does this.
+				size = pick(zh, fmt.Sprintf("%s，已用 %.0f%%", binarySize(z.SizeBytes), z.CapPct), fmt.Sprintf("%s, %.0f%% used", binarySize(z.SizeBytes), z.CapPct))
+			}
+			rows = append(rows, invRow{cat: pick(zh, "ZFS 池", "ZFS pool"), item: z.Name, model: z.Layout, spec: joinParts(members, size), status: z.State})
 		}
 		for _, n := range hw.Network {
 			speed := ""
-			if n.SpeedMbps > 0 {
-				speed = strconv.Itoa(n.SpeedMbps) + " Mbps"
+			if n.SpeedMbps > 0 && n.OperState == "up" {
+				speed = linkSpeedText(n.SpeedMbps)
 			}
 			duplex := ""
 			switch n.Duplex {
@@ -247,7 +253,14 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 			case "half":
 				duplex = pick(zh, "半双工", "half duplex")
 			}
-			rows = append(rows, invRow{cat: pick(zh, "网卡", "NIC"), item: n.Name, spec: joinParts(speed, duplex), status: n.OperState})
+			if speed == "" {
+				duplex = ""
+			}
+			mac := ""
+			if n.MAC != "" {
+				mac = "MAC " + n.MAC
+			}
+			rows = append(rows, invRow{cat: pick(zh, "网卡", "NIC"), item: n.Name, model: n.Model, spec: joinParts(speed, duplex, mac), status: linkStateText(n, zh)})
 		}
 		for i, g := range hw.GPUs {
 			spec := ""
@@ -263,6 +276,96 @@ func inventoryRows(m SystemMetric, zh bool) []invRow {
 		}
 	}
 	return rows
+}
+
+// cacheText writes an L3 cache the way the hardware tab does: "8 MiB",
+// "27.5 MiB", or the total with its parts when there are several
+// ("128 MiB (8 × 16 MiB)"). Agents report the size of one as "8192K".
+func cacheText(size string, instances int) string {
+	m := cacheSizeRe.FindStringSubmatch(strings.TrimSpace(size))
+	if m == nil {
+		return size
+	}
+	kib, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || kib <= 0 {
+		return size
+	}
+	switch strings.ToUpper(m[2]) {
+	case "M":
+		kib *= 1024
+	case "G":
+		kib *= 1024 * 1024
+	}
+	each := kibText(kib)
+	if instances > 1 {
+		return kibText(kib*float64(instances)) + " (" + strconv.Itoa(instances) + " × " + each + ")"
+	}
+	return each
+}
+
+var cacheSizeRe = regexp.MustCompile(`^([\d.]+)\s*([KMG])?`)
+
+func kibText(kib float64) string {
+	v, unit := kib, "KiB"
+	if v >= 1024 {
+		v, unit = v/1024, "MiB"
+	}
+	if v >= 1024 {
+		v, unit = v/1024, "GiB"
+	}
+	return trimZero(strconv.FormatFloat(v, 'f', 1, 64)) + " " + unit
+}
+
+// linkSpeedText writes a negotiated speed as the hardware tab does
+// ("100 Mbps", "1 Gbps", "2.5 Gbps", "25 Gbps").
+func linkSpeedText(mbps int) string {
+	if mbps >= 1000 {
+		return trimZero(strconv.FormatFloat(float64(mbps)/1000, 'f', 1, 64)) + " Gbps"
+	}
+	return strconv.Itoa(mbps) + " Mbps"
+}
+
+// linkStateText names a port's state in the words of the hardware tab.
+func linkStateText(n NetInterface, zh bool) string {
+	switch {
+	case n.OperState == "up":
+		return pick(zh, "已连接", "up")
+	case n.AdminState == "down":
+		return pick(zh, "未启用", "disabled")
+	case n.OperState == "" || n.OperState == "unknown":
+		return pick(zh, "未知", "unknown")
+	}
+	return pick(zh, "已断开", "down")
+}
+
+// raidStatus: an array's state and any operation in progress, as the
+// hardware tab shows them ("降级，重建中 12.5%", "正常，校验中 40%").
+func raidStatus(a RAIDArray, zh bool) string {
+	var status string
+	switch {
+	case strings.EqualFold(a.State, "inactive"):
+		return pick(zh, "未激活", "inactive")
+	case a.Degraded || (a.DisksTotal > 0 && a.DisksActive < a.DisksTotal):
+		status = pick(zh, "降级", "degraded")
+	default:
+		status = pick(zh, "正常", "healthy")
+	}
+	if a.RebuildPct == nil {
+		return status
+	}
+	pct := trimZero(strconv.FormatFloat(*a.RebuildPct, 'f', 1, 64)) + "%"
+	var op string
+	switch a.Sync {
+	case "check":
+		op = pick(zh, "校验中 ", "checking ")
+	case "resync":
+		op = pick(zh, "同步中 ", "resyncing ")
+	case "reshape":
+		op = pick(zh, "重塑中 ", "reshaping ")
+	default:
+		op = pick(zh, "重建中 ", "rebuilding ")
+	}
+	return status + pick(zh, "，", ", ") + op + pct
 }
 
 func joinWords(a, b string) string {

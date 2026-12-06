@@ -182,6 +182,10 @@ func TestSSDLifeLeft(t *testing.T) {
 		{"SSD_LifeLeft(0.01%)", 100, 9147, 91.47, true},
 		{"Drive_Life_Remaining%", 92, 92, 92, true},
 		{"Percent_Lifetime_Remain", 97, 97, 97, true},
+		// Crucial / Micron: the raw value is the life used (MX500 at 3 %).
+		{"Percent_Lifetime_Remain", 97, 3, 97, true},
+		{"Percent_Lifetime_Remain", 100, 0, 100, true},
+		{"Perc_Rated_Life_Used", 100, 5, 95, true},
 		{"Media_Wearout_Indicator", 95, 0, 95, true},
 		{"Wear_Leveling_Count", 99, 12, 99, true},
 		{"Percent_Lifetime_Used", 100, 3, 97, true},

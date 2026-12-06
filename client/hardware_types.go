@@ -29,6 +29,10 @@ type CPUHardware struct {
 	MHz     float64 `json:"mhz,omitempty"`
 	MaxMHz  float64 `json:"max_mhz,omitempty"`
 	L3Cache string  `json:"l3_cache,omitempty"`
+	// How many L3 caches of that size there are: one per socket on Intel,
+	// one per CCX or CCD on AMD (an EPYC 7502P has eight of 16 MiB). Left
+	// out in a virtual machine, whose sockets are whatever it was given.
+	L3Instances int `json:"l3_instances,omitempty"`
 }
 
 type MemoryHardware struct {
@@ -53,12 +57,15 @@ type DIMMInfo struct {
 	PartNumber   string `json:"part_number,omitempty"`
 	ECC          bool   `json:"ecc"`
 	Rank         int    `json:"rank,omitempty"`
+	// The SMBIOS bank locator, for nameDIMMSlots; not sent.
+	bank string
 }
 
 type DiskHardware struct {
 	Device        string   `json:"device"`
 	Model         string   `json:"model,omitempty"`
 	Serial        string   `json:"serial,omitempty"`
+	Firmware      string   `json:"firmware,omitempty"`
 	Type          string   `json:"type,omitempty"`
 	SizeBytes     uint64   `json:"size_bytes,omitempty"`
 	SMARTStatus   string   `json:"smart_status,omitempty"`
@@ -94,6 +101,10 @@ type RAIDArray struct {
 	DisksActive int      `json:"disks_active"`
 	Degraded    bool     `json:"degraded"`
 	RebuildPct  *float64 `json:"rebuild_pct,omitempty"`
+	// The operation RebuildPct measures, as /proc/mdstat names it:
+	// "recovery" (a member is rebuilt), "resync", "check" (the routine
+	// scrub) or "reshape".
+	Sync string `json:"sync,omitempty"`
 }
 
 type ZFSPool struct {
@@ -106,12 +117,17 @@ type ZFSPool struct {
 	DevicesTotal  int      `json:"devices_total,omitempty"`
 	DevicesOnline int      `json:"devices_online,omitempty"`
 	RebuildPct    *float64 `json:"rebuild_pct,omitempty"`
+	// From `zpool list`: the pool's raw size, what is allocated (parity
+	// included on raidz) and the share allocated, as zpool shows it.
+	SizeBytes  uint64  `json:"size_bytes,omitempty"`
+	AllocBytes uint64  `json:"alloc_bytes,omitempty"`
+	CapPct     float64 `json:"cap_pct,omitempty"`
 }
 
 type Sensor struct {
 	Chip  string   `json:"chip,omitempty"`
 	Label string   `json:"label"`
-	Kind  string   `json:"kind"` // temp, fan, volt, power, current, psu
+	Kind  string   `json:"kind"` // temp, fan, volt, power, current, psu, state (a BMC's discrete sensor)
 	Value float64  `json:"value"`
 	Unit  string   `json:"unit,omitempty"` // C, RPM, V, W, A
 	Max   *float64 `json:"max,omitempty"`
@@ -123,7 +139,11 @@ type Sensor struct {
 }
 
 type NetInterface struct {
-	Name      string `json:"name"`
+	Name string `json:"name"`
+	// The port's controller ("Intel I210 Gigabit Network Connection", or
+	// its driver where the PCI name list is missing) and hardware address.
+	Model     string `json:"model,omitempty"`
+	MAC       string `json:"mac,omitempty"`
 	SpeedMbps int    `json:"speed_mbps"`
 	Duplex    string `json:"duplex,omitempty"`
 	OperState string `json:"oper_state,omitempty"`

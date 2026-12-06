@@ -28,7 +28,7 @@ func TestEvaluateHealthVerdicts(t *testing.T) {
 	}
 
 	warn := &HardwareInfo{CollectedAt: now,
-		Disks:       []DiskHardware{{Device: "sda", SMARTStatus: "passed", Reallocated: i64(12), TempC: f64(88)}, {Device: "sdb", Type: "ssd", SMARTStatus: "passed", WearPct: f64(94)}},
+		Disks:       []DiskHardware{{Device: "sda", Type: "hdd", SMARTStatus: "passed", Reallocated: i64(12), TempC: f64(58)}, {Device: "sdb", Type: "ssd", SMARTStatus: "passed", WearPct: f64(94)}},
 		Filesystems: []FilesystemInfo{{Mount: "/data", UsedPct: 91}},
 		Network: []NetInterface{
 			{Name: "eno1", SpeedMbps: 100, Duplex: "half", OperState: "up"},
@@ -251,5 +251,286 @@ func TestBoundAgentFieldsClipsOversizedStringsOnRuneBoundaries(t *testing.T) {
 	}
 	if !utf8.ValidString(m.CPUModel) {
 		t.Fatalf("clipping produced invalid UTF-8")
+	}
+}
+
+// Drive temperatures are judged by the drive's type: a hard disk at 58 °C is
+// past its comfortable range, an NVMe drive at 58 °C is idling.
+func TestDiskTemperatureLimitsFollowTheDriveType(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		typ   string
+		temp  float64
+		level string
+	}{
+		{"hdd", 50, ""}, {"hdd", 55, "warn"}, {"hdd", 64, "warn"}, {"hdd", 65, "crit"},
+		{"ssd", 69, ""}, {"ssd", 70, "warn"}, {"ssd", 80, "crit"},
+		{"nvme", 74, ""}, {"nvme", 75, "warn"}, {"nvme", 84, "warn"}, {"nvme", 85, "crit"},
+		{"", 72, "warn"}, // unknown type: the SSD limits
+	}
+	for _, c := range cases {
+		r := evaluateHealth(&HardwareInfo{CollectedAt: now, Disks: []DiskHardware{{Device: "sda", Type: c.typ, TempC: f64(c.temp)}}}, now)
+		if got := r.Marks["disks/0/temp"]; got != c.level {
+			t.Errorf("%s at %.0f °C: mark %q, want %q (%v)", c.typ, c.temp, got, c.level, r.Issues)
+		}
+		if (c.level == "crit") != (r.Critical == 1) {
+			t.Errorf("%s at %.0f °C: %d critical", c.typ, c.temp, r.Critical)
+		}
+	}
+}
+
+// Board sensors: a chip's own limits where it has believable ones, nothing
+// from readings that are not temperatures, the BMC's verdict for its own
+// sensors, and a drive's temperature only once (from the disk list).
+func TestSensorTemperatureRules(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now,
+		Disks: []DiskHardware{{Device: "nvme0n1", Type: "nvme", TempC: f64(78)}},
+		Sensors: []Sensor{
+			{Chip: "coretemp", Label: "Package id 0", Kind: "temp", Value: 82, Max: f64(80), Crit: f64(100)}, // 0: over its own "high"
+			{Chip: "coretemp", Label: "Core 0", Kind: "temp", Value: 100, Max: f64(80), Crit: f64(100)},      // 1: at its "crit"
+			{Chip: "nct6798", Label: "AUXTIN1", Kind: "temp", Value: 127},                                    // 2: unconnected input
+			{Chip: "nct6798", Label: "AUXTIN3", Kind: "temp", Value: -62},                                    // 3: unconnected input
+			{Chip: "nct6798", Label: "SYSTIN", Kind: "temp", Value: 70, Max: f64(0)},                         // 4: unset limit, under 85
+			{Chip: "ipmi", Label: "VRM Temp", Kind: "temp", Value: 95, Unit: "C", Status: "ok"},              // 5: the BMC says fine
+			{Chip: "ipmi", Label: "CPU Temp", Kind: "temp", Value: 92, Unit: "C", Status: "cr"},              // 6: the BMC says critical
+			{Chip: "nvme", Label: "Composite", Kind: "temp", Value: 78, Max: f64(70), Crit: f64(80)},         // 7: same drive as nvme0n1
+		},
+	}
+	r := evaluateHealth(hw, now)
+	want := map[string]string{"sensors/0": "warn", "sensors/1": "crit", "sensors/6": "crit", "disks/0/temp": "warn"}
+	for p, lv := range want {
+		if r.Marks[p] != lv {
+			t.Errorf("%s: %q, want %q", p, r.Marks[p], lv)
+		}
+	}
+	for _, p := range []string{"sensors/2", "sensors/3", "sensors/4", "sensors/5", "sensors/7"} {
+		if r.Marks[p] != "" {
+			t.Errorf("%s should raise nothing: %q (%v)", p, r.Marks[p], r.Issues)
+		}
+	}
+	joined := strings.Join(r.Issues, "\n")
+	if !strings.Contains(joined, "温度 CPU Temp: 92℃") || !strings.Contains(strings.Join(r.IssuesEN, "\n"), "Temperature CPU Temp: 92°C") {
+		t.Errorf("BMC reading without its unit: %v / %v", r.Issues, r.IssuesEN)
+	}
+	if len(r.Issues) != 4 {
+		t.Errorf("%d issues: %v", len(r.Issues), r.Issues)
+	}
+	// Without smartctl the drive's own sensor is all there is, held to the
+	// drive's own limits.
+	hw.Disks[0].TempC = nil
+	if r := evaluateHealth(hw, now); r.Marks["sensors/7"] != "warn" {
+		t.Errorf("nvme sensor without a SMART temperature: %q (%v)", r.Marks["sensors/7"], r.Issues)
+	}
+}
+
+// A board's fan headers all read, and an empty one reads 0 RPM for ever: it
+// is a stopped fan only once it has been seen turning.
+func TestFanStoppedOnlyOnceItTurned(t *testing.T) {
+	now := time.Now()
+	snap := func(fan2 float64) *HardwareInfo {
+		return &HardwareInfo{CollectedAt: now, Sensors: []Sensor{
+			{Chip: "nct6798", Label: "fan1", Kind: "fan", Value: 1200, Unit: "RPM"},
+			{Chip: "nct6798", Label: "fan2", Kind: "fan", Value: fan2, Unit: "RPM"},
+			{Chip: "nct6798", Label: "fan3", Kind: "fan", Value: 0, Unit: "RPM"}, // empty header
+		}}
+	}
+	a := snap(900)
+	carryCounters(a, nil, now)
+	if r := evaluateHealth(a, now); r.Level != HealthOK || !a.Sensors[1].Spun || a.Sensors[2].Spun {
+		t.Fatalf("all turning or empty: %s %v, spun %v %v", r.Level, r.Issues, a.Sensors[1].Spun, a.Sensors[2].Spun)
+	}
+	b := snap(0)
+	carryCounters(b, a, now)
+	r := evaluateHealth(b, now)
+	if r.Level != HealthWarn || len(r.Issues) != 1 || r.Marks["sensors/1"] != "warn" || !strings.Contains(r.Issues[0], "fan2 停转") {
+		t.Fatalf("fan2 stopped: %s %v %v", r.Level, r.Issues, r.Marks)
+	}
+	// It stays a stopped fan on the next snapshot too.
+	c := snap(0)
+	carryCounters(c, b, now)
+	if r := evaluateHealth(c, now); len(r.Issues) != 1 {
+		t.Fatalf("still stopped: %v", r.Issues)
+	}
+	// An agent cannot claim it.
+	d := snap(0)
+	d.Sensors[2].Spun = true
+	carryCounters(d, nil, now)
+	if d.Sensors[2].Spun {
+		t.Fatal("spun is the server's to set")
+	}
+}
+
+// Only a recovery rebuilds a member: the monthly check, a resync and a
+// reshape are routine and raise nothing. Agents before 1.1.1 say nothing of
+// the kind, and their progress stays a rebuild.
+func TestRAIDSyncKinds(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		sync     string
+		degraded bool
+		want     string
+	}{
+		{"check", false, ""}, {"resync", false, ""}, {"reshape", false, ""},
+		{"recovery", false, "md0 正在重建 12.5%"}, {"", false, "md0 正在重建 12.5%"},
+		{"recovery", true, "md0 (raid1) 降级 1/2，重建 12.5%"},
+	} {
+		arr := RAIDArray{Name: "md0", Level: "raid1", State: "active", DisksTotal: 2, DisksActive: 2, RebuildPct: f64(12.5), Sync: c.sync}
+		if c.degraded {
+			arr.DisksActive, arr.Degraded = 1, true
+		}
+		r := evaluateHealth(&HardwareInfo{CollectedAt: now, RAID: []RAIDArray{arr}}, now)
+		got := strings.Join(r.Issues, "\n")
+		if got != c.want {
+			t.Errorf("%q degraded=%v: %q, want %q", c.sync, c.degraded, got, c.want)
+		}
+	}
+	// An array that did not assemble says so, without "() 0/0".
+	r := evaluateHealth(&HardwareInfo{CollectedAt: now, RAID: []RAIDArray{{Name: "md127", State: "inactive", Degraded: true}}}, now)
+	if r.Level != HealthCritical || len(r.Issues) != 1 || r.Issues[0] != "md127 未激活" || r.IssuesEN[0] != "md127 inactive" || r.Marks["raid/0/state"] != "crit" {
+		t.Fatalf("inactive array: %s %v %v", r.Level, r.Issues, r.IssuesEN)
+	}
+}
+
+// The marks name exactly the readings the issues are about, with the
+// issue's level; an agent's own marks never survive a write.
+func TestMarksFollowTheIssues(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now,
+		Disks:       []DiskHardware{{Device: "sda", Type: "ssd", SMARTStatus: "failed", Reallocated: i64(3), TempC: f64(40)}},
+		Filesystems: []FilesystemInfo{{Mount: "/", UsedPct: 50}, {Mount: "/data", UsedPct: 96}},
+		Network:     []NetInterface{{Name: "eno1", OperState: "up", SpeedMbps: 100}, {Name: "eno2", OperState: "down", AdminState: "up"}},
+		Memory:      &MemoryHardware{ECCSupported: true, ECCCorrectable: 5},
+		GPUs:        []GPUInfo{{Name: "A", TempC: 60}, {Name: "B", TempC: 90}},
+	}
+	r := evaluateHealth(hw, now)
+	want := map[string]string{
+		"disks/0/smart": "crit", "disks/0/realloc": "warn", "filesystems/1/usage": "crit",
+		"network/0/speed": "warn", "network/1/link": "warn", "gpus/1/temp": "warn",
+	}
+	if len(r.Marks) != len(want) {
+		t.Fatalf("marks %v, want %v", r.Marks, want)
+	}
+	for p, lv := range want {
+		if r.Marks[p] != lv {
+			t.Errorf("%s: %q, want %q", p, r.Marks[p], lv)
+		}
+	}
+	if r := evaluateHealth(&HardwareInfo{CollectedAt: now}, now); r.Marks != nil {
+		t.Fatalf("a healthy snapshot has no marks: %v", r.Marks)
+	}
+
+	m := SystemMetric{ID: "x"}
+	in := &HardwareInfo{CollectedAt: now, Marks: map[string]string{"disks/0/temp": "crit"}}
+	applyHardware(&m, in, nil)
+	if m.Hardware.Marks != nil {
+		t.Fatalf("agent-sent marks kept: %v", m.Hardware.Marks)
+	}
+}
+
+func TestSensorReadingUnits(t *testing.T) {
+	for _, c := range []struct {
+		s      Sensor
+		zh, en string
+	}{
+		{Sensor{Value: 92, Unit: "C"}, "92℃", "92°C"},
+		{Sensor{Value: 12000, Unit: "RPM"}, "12000 RPM", "12000 RPM"},
+		{Sensor{Value: 12.448, Unit: "V"}, "12.448 V", "12.448 V"},
+		{Sensor{Value: 10.9, Unit: "V"}, "10.9 V", "10.9 V"},
+		{Sensor{Text: "Presence detected, Failure detected"}, "Presence detected, Failure detected", "Presence detected, Failure detected"},
+	} {
+		if zh, en := sensorReading(c.s, true), sensorReading(c.s, false); zh != c.zh || en != c.en {
+			t.Errorf("%+v: %q / %q, want %q / %q", c.s, zh, en, c.zh, c.en)
+		}
+	}
+}
+
+// The public view leaves out the disk firmware and the ports' addresses,
+// like the serials, and never touches the stored snapshot.
+func TestMaskHardwareForPublicStripsFirmwareAndMAC(t *testing.T) {
+	hw := &HardwareInfo{
+		Disks:   []DiskHardware{{Device: "sda", Serial: "S1", Firmware: "SN04"}},
+		Network: []NetInterface{{Name: "eno1", Model: "Intel I210", MAC: "0c:c4:7a:00:00:01"}},
+	}
+	pub := maskHardwareForPublic(hw)
+	if pub.Disks[0].Firmware != "" || pub.Network[0].MAC != "" || pub.Network[0].Model != "Intel I210" {
+		t.Fatalf("public: %+v %+v", pub.Disks[0], pub.Network[0])
+	}
+	if hw.Disks[0].Firmware != "SN04" || hw.Network[0].MAC == "" {
+		t.Fatal("the stored snapshot was changed")
+	}
+}
+
+// `ipmitool sdr elist` names the side of the threshold crossed; agents before
+// 1.1.1 pass that on. The BMC's discrete sensors come as power supplies and
+// as states.
+func TestBMCVerdicts(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now, Sensors: []Sensor{
+		{Chip: "ipmi", Label: "CPU Temp", Kind: "temp", Value: 92, Unit: "C", Status: "ucr"},                            // 0
+		{Chip: "ipmi", Label: "FAN2", Kind: "fan", Value: 300, Unit: "RPM", Status: "lcr"},                              // 1
+		{Chip: "ipmi", Label: "VBAT", Kind: "volt", Value: 2.8, Unit: "V", Status: "lnc"},                               // 2
+		{Chip: "ipmi", Label: "12V", Kind: "volt", Value: 10.682, Unit: "V", Status: "lnr"},                             // 3
+		{Chip: "ipmi", Label: "Drive 0", Kind: "state", Text: "Drive Present, Drive Fault", Status: "cr"},               // 4
+		{Chip: "ipmi", Label: "Fan Redundancy", Kind: "state", Text: "Fully Redundant", Status: "ok"},                   // 5
+		{Chip: "ipmi", Label: "Intrusion", Kind: "state", Text: "General Chassis intrusion", Status: "nc"},              // 6
+		{Chip: "ipmi", Label: "PS2 Status", Kind: "psu", Text: "Presence detected, Power Supply AC lost", Status: "cr"}, // 7
+		{Chip: "ipmi", Label: "PS1 Status", Kind: "psu", Text: "Presence detected", Status: "ok"},                       // 8
+	}}
+	r := evaluateHealth(hw, now)
+	want := map[string]string{"sensors/0": "crit", "sensors/1": "crit", "sensors/2": "warn", "sensors/3": "crit",
+		"sensors/4": "crit", "sensors/5": "", "sensors/6": "warn", "sensors/7": "crit", "sensors/8": ""}
+	for p, lv := range want {
+		if r.Marks[p] != lv {
+			t.Errorf("%s: %q, want %q (%v)", p, r.Marks[p], lv, r.Issues)
+		}
+	}
+	joined := strings.Join(r.Issues, "\n")
+	for _, s := range []string{"温度 CPU Temp: 92℃", "风扇 FAN2: 300 RPM", "部件 Drive 0: Drive Present, Drive Fault", "电源 PS2 Status: Presence detected, Power Supply AC lost"} {
+		if !strings.Contains(joined, s) {
+			t.Errorf("missing %q in %v", s, r.Issues)
+		}
+	}
+	if !strings.Contains(strings.Join(r.IssuesEN, "\n"), "Component Intrusion: General Chassis intrusion") {
+		t.Errorf("english: %v", r.IssuesEN)
+	}
+	if len(r.Issues) != 7 {
+		t.Errorf("%d issues: %v", len(r.Issues), r.Issues)
+	}
+}
+
+func TestZFSPoolCapacity(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now, ZFS: []ZFSPool{
+		{Name: "rpool", State: "ONLINE", SizeBytes: 2e12, AllocBytes: 1.58e12, CapPct: 79},
+		{Name: "tank", State: "ONLINE", SizeBytes: 48e12, AllocBytes: 40.8e12, CapPct: 85},
+		{Name: "vm", State: "ONLINE", SizeBytes: 4e12, AllocBytes: 3.68e12, CapPct: 92},
+		{Name: "old", State: "ONLINE"}, // an agent before 1.1.1: no size
+	}}
+	r := evaluateHealth(hw, now)
+	if r.Marks["zfs/0/capacity"] != "" || r.Marks["zfs/1/capacity"] != "warn" || r.Marks["zfs/2/capacity"] != "crit" || r.Marks["zfs/3/capacity"] != "" {
+		t.Fatalf("marks: %v (%v)", r.Marks, r.Issues)
+	}
+	if !strings.Contains(strings.Join(r.Issues, "\n"), "ZFS 池 vm 已用 92%") || !strings.Contains(strings.Join(r.IssuesEN, "\n"), "ZFS pool tank is 85% full") {
+		t.Fatalf("texts: %v / %v", r.Issues, r.IssuesEN)
+	}
+	if len(r.Issues) != 2 {
+		t.Fatalf("%d issues: %v", len(r.Issues), r.Issues)
+	}
+}
+
+func TestSSDWearPastRatedEndurance(t *testing.T) {
+	now := time.Now()
+	hw := &HardwareInfo{CollectedAt: now, Disks: []DiskHardware{
+		{Device: "nvme0n1", Type: "nvme", WearPct: f64(92)},
+		{Device: "sdc", Type: "ssd", WearPct: f64(120)},
+	}}
+	r := evaluateHealth(hw, now)
+	joined := strings.Join(r.Issues, "\n")
+	if !strings.Contains(joined, "nvme0n1: SSD 剩余寿命仅 8%") || !strings.Contains(joined, "sdc: SSD 已超出额定写入寿命（已用 120%）") {
+		t.Fatalf("%v", r.Issues)
+	}
+	if !strings.Contains(strings.Join(r.IssuesEN, "\n"), "sdc: SSD past its rated endurance (120% used)") {
+		t.Fatalf("%v", r.IssuesEN)
 	}
 }

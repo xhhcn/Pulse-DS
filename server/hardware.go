@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,6 +31,14 @@ type HardwareInfo struct {
 	Network     []NetInterface   `json:"network,omitempty"`
 	GPUs        []GPUInfo        `json:"gpus,omitempty"`
 	System      *SystemHardware  `json:"system,omitempty"`
+	// Marks is the server's verdict on single readings: which ones an issue
+	// was raised for and how serious it is, by path ("disks/0/temp",
+	// "sensors/12", "network/1/link") → "warn" or "crit". It is worked out
+	// when a snapshot is served (see handleMetrics), never taken from an
+	// agent, so the hardware tab colours a value exactly as the issue list
+	// judges it: a disk at 58 °C is amber because the issue about it is a
+	// warning, not because the page has thresholds of its own.
+	Marks map[string]string `json:"marks,omitempty"`
 }
 
 // Agents describe their own hardware, but they must not decide how large
@@ -96,6 +106,10 @@ type CPUHardware struct {
 	MHz     float64 `json:"mhz,omitempty"`     // current average frequency
 	MaxMHz  float64 `json:"max_mhz,omitempty"` // cpufreq maximum
 	L3Cache string  `json:"l3_cache,omitempty"`
+	// How many L3 caches of that size the machine has (agents 1.1.1+): one
+	// per socket on Intel, one per CCX or CCD on AMD, so an EPYC 7502P is
+	// 8 × 16 MiB. 0 from older agents, whose L3Cache is the first one only.
+	L3Instances int `json:"l3_instances,omitempty"`
 }
 
 type MemoryHardware struct {
@@ -131,8 +145,9 @@ type DIMMInfo struct {
 type DiskHardware struct {
 	Device        string   `json:"device"` // sda, nvme0n1
 	Model         string   `json:"model,omitempty"`
-	Serial        string   `json:"serial,omitempty"` // admin view only
-	Type          string   `json:"type,omitempty"`   // hdd, ssd, nvme
+	Serial        string   `json:"serial,omitempty"`   // admin view only
+	Firmware      string   `json:"firmware,omitempty"` // admin view only, like the BIOS version
+	Type          string   `json:"type,omitempty"`     // hdd, ssd, nvme
 	SizeBytes     uint64   `json:"size_bytes,omitempty"`
 	SMARTStatus   string   `json:"smart_status,omitempty"` // passed, failed, unknown
 	TempC         *float64 `json:"temp_c,omitempty"`
@@ -167,6 +182,12 @@ type RAIDArray struct {
 	DisksActive int      `json:"disks_active"`
 	Degraded    bool     `json:"degraded"`
 	RebuildPct  *float64 `json:"rebuild_pct,omitempty"`
+	// What RebuildPct measures (agents 1.1.1+), as /proc/mdstat names it:
+	// "recovery" rebuilds a member, "resync" makes the copies agree after an
+	// unclean shutdown or a new array, "check" is the routine scrub (Debian
+	// runs one on the first Sunday of every month), "reshape" a change of
+	// layout. Only a recovery is a rebuild; empty from older agents.
+	Sync string `json:"sync,omitempty"`
 }
 
 type ZFSPool struct {
@@ -180,24 +201,45 @@ type ZFSPool struct {
 	DevicesTotal  int      `json:"devices_total,omitempty"`
 	DevicesOnline int      `json:"devices_online,omitempty"`
 	RebuildPct    *float64 `json:"rebuild_pct,omitempty"`
+	// From `zpool list` (agents 1.1.1+): the pool's raw size, what is
+	// allocated (parity included on raidz) and the share allocated, as
+	// zpool shows it. A dataset's free space is the pool's, so only the
+	// pool says how full it is. 0 from older agents.
+	SizeBytes  uint64  `json:"size_bytes,omitempty"`
+	AllocBytes uint64  `json:"alloc_bytes,omitempty"`
+	CapPct     float64 `json:"cap_pct,omitempty"`
 }
 
 type Sensor struct {
-	Chip  string   `json:"chip,omitempty"`
-	Label string   `json:"label"`
-	Kind  string   `json:"kind"` // temp, fan, volt, power, current, psu
+	Chip  string `json:"chip,omitempty"`
+	Label string `json:"label"`
+	// temp, fan, volt, power, current, psu, or state: a BMC's discrete
+	// sensor other than a power supply (redundancy, a drive slot, a CPU's
+	// status), listed when it reports trouble or is a redundancy sensor.
+	Kind  string   `json:"kind"`
 	Value float64  `json:"value"`
 	Unit  string   `json:"unit,omitempty"` // C, RPM, V, W, A
 	Max   *float64 `json:"max,omitempty"`
 	Crit  *float64 `json:"crit,omitempty"`
-	// IPMI sensors carry the BMC's own verdict (ok / nc / cr / nr) and, for
-	// discrete readings such as a PSU state, the text instead of a number.
+	// IPMI sensors carry the BMC's own verdict (ok / nc / cr / nr; agents
+	// before 1.1.1 pass on `sdr elist`'s lnc / ucr ... as they are, see
+	// bmcLevel) and, for discrete readings such as a PSU state, the text
+	// instead of a number.
 	Status string `json:"status,omitempty"`
 	Text   string `json:"text,omitempty"`
+	// Spun: this fan has been seen turning. A board's monitoring chip lists
+	// every fan header, and an empty one reads 0 RPM for ever, so a fan
+	// counts as stopped only once it has turned (see carryCounters). Set by
+	// the server; agents never send it.
+	Spun bool `json:"spun,omitempty"`
 }
 
 type NetInterface struct {
-	Name       string  `json:"name"`
+	Name string `json:"name"`
+	// The port's controller ("Intel I210 Gigabit Network Connection") and
+	// its hardware address (agents 1.1.1+, Linux). The address is admin-only.
+	Model      string  `json:"model,omitempty"`
+	MAC        string  `json:"mac,omitempty"`
 	SpeedMbps  int     `json:"speed_mbps"` // -1 = unknown (virtual)
 	Duplex     string  `json:"duplex,omitempty"`
 	OperState  string  `json:"oper_state,omitempty"`
@@ -268,6 +310,19 @@ func carryCounters(cur, prev *HardwareInfo, now time.Time) {
 		}
 		cur.Memory.ECCTrack, cur.Memory.ECCRecent = w.advance(total, now, healthECCWindow)
 	}
+	// A fan that has turned once stays known as one that turns.
+	spun := map[string]bool{}
+	if prev != nil {
+		for _, s := range prev.Sensors {
+			if s.Kind == "fan" && s.Spun {
+				spun[sensorKey(s)] = true
+			}
+		}
+	}
+	for i := range cur.Sensors {
+		s := &cur.Sensors[i]
+		s.Spun = s.Kind == "fan" && (s.Value > 0 || spun[sensorKey(*s)])
+	}
 }
 
 type GPUInfo struct {
@@ -304,9 +359,23 @@ const (
 
 // Thresholds. Constants for now; an admin-configurable version is planned.
 const (
-	healthTempWarnC          = 85.0
-	healthFSWarnPct          = 90.0
-	healthFSCritPct          = 95.0
+	// Components without limits of their own: a CPU package, a GPU, a board
+	// sensor whose chip reports none. A chip that does report limits is held
+	// to them (sensorTempLimits); a BMC's sensors to the BMC's verdict.
+	healthTempWarnC = 85.0
+	// A chip's own limit below this is taken for an unset register rather
+	// than a limit: no CPU, drive or board sensor is meant to stay under it.
+	healthTempLimitFloor = 50.0
+	// Readings outside (0, 125) °C are not temperatures: an unconnected
+	// thermistor input on a board's monitoring chip reads +127 or -62 °C,
+	// an unimplemented PCH channel 0 °C, for ever.
+	healthTempMaxPlausible = 125.0
+	healthFSWarnPct        = 90.0
+	healthFSCritPct        = 95.0
+	// A ZFS pool slows down as it fills and stops taking writes short of
+	// full (its slop reserve): TrueNAS warns at 80 % and calls 90 % critical.
+	healthZFSWarnPct         = 80.0
+	healthZFSCritPct         = 90.0
 	healthNVMeSpareCritPct   = 10.0
 	healthNVMeWearWarnPct    = 90.0 // also used for SATA SSD life (wear = 100 - life left)
 	healthLoadPerCoreWarn    = 2.0
@@ -330,8 +399,9 @@ const (
 
 // maskHardwareForPublic strips what an attacker could act on from a snapshot
 // before it is handed to unauthenticated viewers: serial numbers, the exact
-// kernel and BIOS versions (both map straight to CVE lists), the board model
-// and memory part numbers. Capacities, models, temperatures and the health
+// kernel, BIOS and disk firmware versions (all map straight to CVE and
+// erratum lists), the board model, memory part numbers and the network
+// ports' hardware addresses. Capacities, models, temperatures and the health
 // verdict stay, so the public page remains useful. The metric is a value
 // copy, but Hardware is a pointer with shared slices, so everything touched
 // is cloned first.
@@ -345,6 +415,14 @@ func maskHardwareForPublic(hw *HardwareInfo) *HardwareInfo {
 		copy(clone.Disks, hw.Disks)
 		for i := range clone.Disks {
 			clone.Disks[i].Serial = ""
+			clone.Disks[i].Firmware = ""
+		}
+	}
+	if len(hw.Network) > 0 {
+		clone.Network = make([]NetInterface, len(hw.Network))
+		copy(clone.Network, hw.Network)
+		for i := range clone.Network {
+			clone.Network[i].MAC = ""
 		}
 	}
 	if hw.Memory != nil && len(hw.Memory.DIMMs) > 0 {
@@ -367,8 +445,6 @@ func maskHardwareForPublic(hw *HardwareInfo) *HardwareInfo {
 	return &clone
 }
 
-// evaluateHealth turns a hardware snapshot into a verdict and an ordered list
-// of issues (critical first). now is injected for testability.
 // issueList collects health issues in both UI languages, each with a stable
 // key: what is wrong and where ("disk:sda:realloc", "fs:/data:usage"), with
 // none of the changing figures in the text. The alert engine tracks issues
@@ -407,23 +483,85 @@ type healthResult struct {
 	IssuesEN []string // English, index-aligned with Issues
 	Keys     []string // stable keys, index-aligned with Issues (see issueList)
 	Critical int      // how many leading entries of Issues are critical
+	// The readings the issues were raised for, see HardwareInfo.Marks; nil
+	// when there are none.
+	Marks map[string]string
+}
+
+// diskTempLimits: the temperatures at which a drive of this type is a
+// warning and critical. Hard disks are specified for at most 60 °C (5–60 °C
+// is the usual operating range), so one at 55 °C runs hot and one at 65 °C
+// is outside its specification. SATA and SAS SSDs are specified for 70 °C.
+// An NVMe drive reports its controller's temperature, which runs warmer, and
+// begins to throttle itself at around 80 °C.
+func diskTempLimits(typ string) (warn, crit float64) {
+	switch strings.ToLower(typ) {
+	case "hdd":
+		return 55, 65
+	case "nvme":
+		return 75, 85
+	}
+	return 70, 80 // SATA and SAS SSDs, flash cards, drives of unknown type
+}
+
+// sensorTempLimits: a monitoring chip's own limits where it reports believable
+// ones — its "high" lowers the warning point, its "crit" adds a critical one —
+// else the general warning point. crit is 0 when the chip has none.
+func sensorTempLimits(s Sensor) (warn, crit float64) {
+	warn = healthTempWarnC
+	if s.Max != nil && *s.Max >= healthTempLimitFloor && *s.Max < warn {
+		warn = *s.Max
+	}
+	if s.Crit != nil && *s.Crit >= healthTempLimitFloor {
+		crit = *s.Crit
+	}
+	return warn, crit
+}
+
+// plausibleTemp: whether a monitoring chip's reading can be a temperature at
+// all (see healthTempMaxPlausible).
+func plausibleTemp(v float64) bool {
+	return v > 0 && v < healthTempMaxPlausible
+}
+
+// driveTempChip: the kernel drivers that report a drive's own temperature,
+// which the disk list already carries when smartctl answers.
+func driveTempChip(chip string) bool {
+	return chip == "nvme" || chip == "drivetemp"
 }
 
 // evaluateHealth derives the health level and the issue list (Chinese and
 // English, index-aligned) from a hardware snapshot. Critical issues are listed
 // before warnings; each group is sorted so the list is stable between pushes.
+// Each issue also marks the reading it is about (healthResult.Marks).
 func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 	if hw == nil {
 		return healthResult{Level: HealthUnknown}
 	}
 	var crit, warn issueList
+	marks := map[string]string{}
+	mark := func(path, level string) {
+		if marks[path] != "crit" {
+			marks[path] = level
+		}
+	}
+	critOn := func(path, key, zh, en string) {
+		crit.add(key, zh, en)
+		mark(path, "crit")
+	}
+	warnOn := func(path, key, zh, en string) {
+		warn.add(key, zh, en)
+		mark(path, "warn")
+	}
 
 	if !hw.CollectedAt.IsZero() && now.Sub(hw.CollectedAt) > healthHardwareStaleAfter {
 		mins := int(now.Sub(hw.CollectedAt).Minutes())
 		warn.add("stale", fmt.Sprintf("硬件数据已 %d 分钟未更新", mins), fmt.Sprintf("Hardware data is %d min old", mins))
 	}
 
-	for _, d := range hw.Disks {
+	driveTemps := false
+	for i, d := range hw.Disks {
+		p := fmt.Sprintf("disks/%d/", i)
 		name := d.Device
 		if d.Model != "" {
 			name = d.Device + " (" + d.Model + ")"
@@ -437,46 +575,76 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 		}
 		switch strings.ToLower(d.SMARTStatus) {
 		case "failed":
-			crit.add("disk:"+dk+":smart", name+": S.M.A.R.T. 整体健康检查未通过", name+": S.M.A.R.T. overall health FAILED")
+			critOn(p+"smart", "disk:"+dk+":smart", name+": S.M.A.R.T. 整体健康检查未通过", name+": S.M.A.R.T. overall health FAILED")
 		}
 		if d.MediaErrors != nil && *d.MediaErrors > 0 {
-			crit.add("disk:"+dk+":media", fmt.Sprintf("%s: NVMe 介质错误 %d", name, *d.MediaErrors), fmt.Sprintf("%s: %s", name, countEN(*d.MediaErrors, "NVMe media error", "NVMe media errors")))
+			critOn(p+"media", "disk:"+dk+":media", fmt.Sprintf("%s: NVMe 介质错误 %d", name, *d.MediaErrors), fmt.Sprintf("%s: %s", name, countEN(*d.MediaErrors, "NVMe media error", "NVMe media errors")))
 		}
 		if d.SpareAvailPct != nil && *d.SpareAvailPct < healthNVMeSpareCritPct {
-			crit.add("disk:"+dk+":spare", fmt.Sprintf("%s: NVMe 可用备用块仅剩 %.0f%%", name, *d.SpareAvailPct), fmt.Sprintf("%s: NVMe spare capacity only %.0f%%", name, *d.SpareAvailPct))
+			critOn(p+"spare", "disk:"+dk+":spare", fmt.Sprintf("%s: NVMe 可用备用块仅剩 %.0f%%", name, *d.SpareAvailPct), fmt.Sprintf("%s: NVMe spare capacity only %.0f%%", name, *d.SpareAvailPct))
 		}
 		if d.Reallocated != nil && *d.Reallocated > 0 {
-			warn.add("disk:"+dk+":realloc", fmt.Sprintf("%s: 重映射扇区 %d", name, *d.Reallocated), fmt.Sprintf("%s: %s", name, countEN(*d.Reallocated, "reallocated sector", "reallocated sectors")))
+			warnOn(p+"realloc", "disk:"+dk+":realloc", fmt.Sprintf("%s: 重映射扇区 %d", name, *d.Reallocated), fmt.Sprintf("%s: %s", name, countEN(*d.Reallocated, "reallocated sector", "reallocated sectors")))
 		}
 		if d.Pending != nil && *d.Pending > 0 {
-			warn.add("disk:"+dk+":pending", fmt.Sprintf("%s: 待映射扇区 %d", name, *d.Pending), fmt.Sprintf("%s: %s", name, countEN(*d.Pending, "pending sector", "pending sectors")))
+			warnOn(p+"pending", "disk:"+dk+":pending", fmt.Sprintf("%s: 待映射扇区 %d", name, *d.Pending), fmt.Sprintf("%s: %s", name, countEN(*d.Pending, "pending sector", "pending sectors")))
 		}
 		if d.WearPct != nil && *d.WearPct >= healthNVMeWearWarnPct {
-			warn.add("disk:"+dk+":wear", fmt.Sprintf("%s: SSD 剩余寿命仅 %.0f%%", name, 100-*d.WearPct), fmt.Sprintf("%s: SSD life remaining only %.0f%%", name, 100-*d.WearPct))
+			zh, en := fmt.Sprintf("%s: SSD 剩余寿命仅 %.0f%%", name, 100-*d.WearPct), fmt.Sprintf("%s: SSD life remaining only %.0f%%", name, 100-*d.WearPct)
+			if *d.WearPct >= 100 {
+				// NVMe and SAS count on past the rated endurance (up to 255 %).
+				zh, en = fmt.Sprintf("%s: SSD 已超出额定写入寿命（已用 %.0f%%）", name, *d.WearPct), fmt.Sprintf("%s: SSD past its rated endurance (%.0f%% used)", name, *d.WearPct)
+			}
+			warnOn(p+"wear", "disk:"+dk+":wear", zh, en)
 		}
-		if d.TempC != nil && *d.TempC >= healthTempWarnC {
-			warn.add("disk:"+dk+":temp", fmt.Sprintf("%s: 温度 %.0f℃", name, *d.TempC), fmt.Sprintf("%s: temperature %.0f°C", name, *d.TempC))
+		if d.TempC != nil {
+			driveTemps = true
+			w, c := diskTempLimits(d.Type)
+			zh, en := fmt.Sprintf("%s: 温度 %.0f℃", name, *d.TempC), fmt.Sprintf("%s: temperature %.0f°C", name, *d.TempC)
+			if *d.TempC >= c {
+				critOn(p+"temp", "disk:"+dk+":temp", zh, en)
+			} else if *d.TempC >= w {
+				warnOn(p+"temp", "disk:"+dk+":temp", zh, en)
+			}
 		}
 	}
 
-	for _, r := range hw.RAID {
-		if r.Degraded || (r.DisksTotal > 0 && r.DisksActive < r.DisksTotal) {
-			zh := fmt.Sprintf("%s (%s) 降级 %d/%d", r.Name, r.Level, r.DisksActive, r.DisksTotal)
-			en := fmt.Sprintf("%s (%s) degraded %d/%d", r.Name, r.Level, r.DisksActive, r.DisksTotal)
-			if r.RebuildPct != nil {
+	for i, r := range hw.RAID {
+		p := fmt.Sprintf("raid/%d/state", i)
+		label := r.Name
+		if r.Level != "" {
+			label += " (" + r.Level + ")"
+		}
+		// Only a recovery rebuilds a member; agents before 1.1.1 do not say
+		// which operation the progress belongs to.
+		rebuild := r.RebuildPct != nil && (r.Sync == "" || r.Sync == "recovery")
+		switch {
+		case strings.EqualFold(r.State, "inactive"):
+			// Not assembled (members missing at boot): nothing on it can be read.
+			critOn(p, "raid:"+r.Name+":degraded", label+" 未激活", label+" inactive")
+		case r.Degraded || (r.DisksTotal > 0 && r.DisksActive < r.DisksTotal):
+			zh, en := label+" 降级", label+" degraded"
+			if r.DisksTotal > 0 {
+				zh += fmt.Sprintf(" %d/%d", r.DisksActive, r.DisksTotal)
+				en += fmt.Sprintf(" %d/%d", r.DisksActive, r.DisksTotal)
+			}
+			if rebuild {
 				zh += fmt.Sprintf("，重建 %.1f%%", *r.RebuildPct)
 				en += fmt.Sprintf(", rebuilding %.1f%%", *r.RebuildPct)
 			}
-			crit.add("raid:"+r.Name+":degraded", zh, en)
-		} else if r.RebuildPct != nil {
-			warn.add("raid:"+r.Name+":rebuild", fmt.Sprintf("%s 正在重建 %.1f%%", r.Name, *r.RebuildPct), fmt.Sprintf("%s rebuilding %.1f%%", r.Name, *r.RebuildPct))
+			critOn(p, "raid:"+r.Name+":degraded", zh, en)
+		case rebuild:
+			warnOn(p, "raid:"+r.Name+":rebuild", fmt.Sprintf("%s 正在重建 %.1f%%", r.Name, *r.RebuildPct), fmt.Sprintf("%s rebuilding %.1f%%", r.Name, *r.RebuildPct))
 		}
+		// A check, a resync or a reshape is routine: the hardware tab shows
+		// its progress, and it raises nothing.
 	}
-	for _, z := range hw.ZFS {
+	for i, z := range hw.ZFS {
+		p := fmt.Sprintf("zfs/%d/", i)
 		switch strings.ToUpper(z.State) {
 		case "ONLINE", "":
 			if z.RebuildPct != nil {
-				warn.add("zfs:"+z.Name+":resilver", fmt.Sprintf("ZFS 池 %s 正在重建 %.1f%%", z.Name, *z.RebuildPct), fmt.Sprintf("ZFS pool %s resilvering %.1f%%", z.Name, *z.RebuildPct))
+				warnOn(p+"state", "zfs:"+z.Name+":resilver", fmt.Sprintf("ZFS 池 %s 正在重建 %.1f%%", z.Name, *z.RebuildPct), fmt.Sprintf("ZFS pool %s resilvering %.1f%%", z.Name, *z.RebuildPct))
 			}
 		case "DEGRADED":
 			zh, en := fmt.Sprintf("ZFS 池 %s 降级", z.Name), fmt.Sprintf("ZFS pool %s degraded", z.Name)
@@ -488,72 +656,92 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 				zh += fmt.Sprintf("，重建 %.1f%%", *z.RebuildPct)
 				en += fmt.Sprintf(", resilvering %.1f%%", *z.RebuildPct)
 			}
-			crit.add("zfs:"+z.Name+":state", zh, en)
+			critOn(p+"state", "zfs:"+z.Name+":state", zh, en)
 		default:
-			crit.add("zfs:"+z.Name+":state", fmt.Sprintf("ZFS 池 %s 状态 %s", z.Name, z.State), fmt.Sprintf("ZFS pool %s state %s", z.Name, z.State))
+			critOn(p+"state", "zfs:"+z.Name+":state", fmt.Sprintf("ZFS 池 %s 状态 %s", z.Name, z.State), fmt.Sprintf("ZFS pool %s state %s", z.Name, z.State))
 		}
 		if z.Errors > 0 {
-			warn.add("zfs:"+z.Name+":errors", fmt.Sprintf("ZFS 池 %s 累计错误 %d", z.Name, z.Errors), fmt.Sprintf("ZFS pool %s has %s", z.Name, countEN(z.Errors, "error", "errors")))
+			warnOn(p+"errors", "zfs:"+z.Name+":errors", fmt.Sprintf("ZFS 池 %s 累计错误 %d", z.Name, z.Errors), fmt.Sprintf("ZFS pool %s has %s", z.Name, countEN(z.Errors, "error", "errors")))
+		}
+		if z.SizeBytes > 0 {
+			zh, en := fmt.Sprintf("ZFS 池 %s 已用 %.0f%%", z.Name, z.CapPct), fmt.Sprintf("ZFS pool %s is %.0f%% full", z.Name, z.CapPct)
+			if z.CapPct >= healthZFSCritPct {
+				critOn(p+"capacity", "zfs:"+z.Name+":capacity", zh, en)
+			} else if z.CapPct >= healthZFSWarnPct {
+				warnOn(p+"capacity", "zfs:"+z.Name+":capacity", zh, en)
+			}
 		}
 	}
 
 	if hw.Memory != nil {
 		if hw.Memory.ECCUncorrectable > 0 {
-			crit.add("ecc:uncorrectable", fmt.Sprintf("内存 ECC 不可纠正错误 %d", hw.Memory.ECCUncorrectable), countEN(hw.Memory.ECCUncorrectable, "uncorrectable ECC memory error", "uncorrectable ECC memory errors"))
+			critOn("memory/ecc", "ecc:uncorrectable", fmt.Sprintf("内存 ECC 不可纠正错误 %d", hw.Memory.ECCUncorrectable), countEN(hw.Memory.ECCUncorrectable, "uncorrectable ECC memory error", "uncorrectable ECC memory errors"))
 		}
 		if hw.Memory.ECCRecent >= healthECCRecentWarn {
-			warn.add("ecc:correctable", fmt.Sprintf("内存 ECC 可纠正错误持续增加：近 24 小时 +%d（累计 %d）", hw.Memory.ECCRecent, hw.Memory.ECCCorrectable),
+			warnOn("memory/ecc", "ecc:correctable", fmt.Sprintf("内存 ECC 可纠正错误持续增加：近 24 小时 +%d（累计 %d）", hw.Memory.ECCRecent, hw.Memory.ECCCorrectable),
 				fmt.Sprintf("correctable ECC memory errors rising: +%d in 24 h (%d total)", hw.Memory.ECCRecent, hw.Memory.ECCCorrectable))
 		}
 	}
 
-	for _, fs := range hw.Filesystems {
+	for i, fs := range hw.Filesystems {
+		p := fmt.Sprintf("filesystems/%d/usage", i)
 		if fs.UsedPct >= healthFSCritPct {
-			crit.add("fs:"+fs.Mount+":usage", fmt.Sprintf("文件系统 %s 已用 %.0f%%", fs.Mount, fs.UsedPct), fmt.Sprintf("Filesystem %s is %.0f%% full", fs.Mount, fs.UsedPct))
+			critOn(p, "fs:"+fs.Mount+":usage", fmt.Sprintf("文件系统 %s 已用 %.0f%%", fs.Mount, fs.UsedPct), fmt.Sprintf("Filesystem %s is %.0f%% full", fs.Mount, fs.UsedPct))
 		} else if fs.UsedPct >= healthFSWarnPct {
-			warn.add("fs:"+fs.Mount+":usage", fmt.Sprintf("文件系统 %s 已用 %.0f%%", fs.Mount, fs.UsedPct), fmt.Sprintf("Filesystem %s is %.0f%% full", fs.Mount, fs.UsedPct))
+			warnOn(p, "fs:"+fs.Mount+":usage", fmt.Sprintf("文件系统 %s 已用 %.0f%%", fs.Mount, fs.UsedPct), fmt.Sprintf("Filesystem %s is %.0f%% full", fs.Mount, fs.UsedPct))
 		}
 	}
 
-	for _, s := range hw.Sensors {
+	for i, s := range hw.Sensors {
+		p := fmt.Sprintf("sensors/%d", i)
 		// BMC verdicts (IPMI): critical / non-recoverable states are incidents
 		// whatever the reading is; non-critical is a warning.
-		switch s.Status {
+		switch bmcLevel(s.Status) {
 		case "cr", "nr":
-			crit.add("sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
+			critOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s, true)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s, false)))
 			continue
 		case "nc":
-			warn.add("sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s)))
+			warnOn(p, "sensor:"+sensorKey(s)+":bmc", fmt.Sprintf("%s %s: %s", ipmiKindZh(s.Kind), sensorName(s), sensorReading(s, true)), fmt.Sprintf("%s %s: %s", ipmiKindEn(s.Kind), sensorName(s), sensorReading(s, false)))
 			continue
 		}
 		switch s.Kind {
 		case "fan":
-			if s.Value == 0 {
-				warn.add("sensor:"+sensorKey(s)+":fan", fmt.Sprintf("风扇 %s 停转", sensorName(s)), fmt.Sprintf("Fan %s stopped", sensorName(s)))
+			// A BMC lists the fans it has; a board's monitoring chip lists every
+			// header, and an empty one reads 0 RPM for ever: such a fan has
+			// stopped only if it was once seen turning (Sensor.Spun).
+			if s.Value == 0 && (s.Chip == "ipmi" || s.Spun) {
+				warnOn(p, "sensor:"+sensorKey(s)+":fan", fmt.Sprintf("风扇 %s 停转", sensorName(s)), fmt.Sprintf("Fan %s stopped", sensorName(s)))
 			}
 		case "psu":
 			if t := strings.ToLower(s.Text); strings.Contains(t, "failure") || strings.Contains(t, "lost") || strings.Contains(t, "fail") {
-				crit.add("sensor:"+sensorKey(s)+":psu", fmt.Sprintf("电源 %s: %s", sensorName(s), s.Text), fmt.Sprintf("PSU %s: %s", sensorName(s), s.Text))
+				critOn(p, "sensor:"+sensorKey(s)+":psu", fmt.Sprintf("电源 %s: %s", sensorName(s), s.Text), fmt.Sprintf("PSU %s: %s", sensorName(s), s.Text))
 			}
 		case "temp":
-			limit := healthTempWarnC
-			if s.Crit != nil && *s.Crit > 0 && *s.Crit < limit {
-				limit = *s.Crit
+			// A BMC judges its own sensors against the platform's thresholds
+			// (above); a drive's temperature is judged in the disk list when
+			// smartctl reports it, by the limits for its type.
+			if s.Status != "" || !plausibleTemp(s.Value) || (driveTemps && driveTempChip(s.Chip)) {
+				continue
 			}
-			if s.Value >= limit {
-				warn.add("sensor:"+sensorKey(s)+":temp", fmt.Sprintf("%s 温度 %.0f℃", sensorName(s), s.Value), fmt.Sprintf("%s temperature %.0f°C", sensorName(s), s.Value))
+			w, c := sensorTempLimits(s)
+			zh, en := fmt.Sprintf("%s 温度 %.0f℃", sensorName(s), s.Value), fmt.Sprintf("%s temperature %.0f°C", sensorName(s), s.Value)
+			if c > 0 && s.Value >= c {
+				critOn(p, "sensor:"+sensorKey(s)+":temp", zh, en)
+			} else if s.Value >= w {
+				warnOn(p, "sensor:"+sensorKey(s)+":temp", zh, en)
 			}
 		}
 	}
 
 	if hw.CPU != nil && hw.CPU.Threads > 0 && len(hw.Load) > 0 {
 		if hw.Load[0] > float64(hw.CPU.Threads)*healthLoadPerCoreWarn {
-			warn.add("load", fmt.Sprintf("负载 %.1f 超过 %d 线程的 %.0f 倍", hw.Load[0], hw.CPU.Threads, healthLoadPerCoreWarn),
+			warnOn("load", "load", fmt.Sprintf("负载 %.1f 超过 %d 线程的 %.0f 倍", hw.Load[0], hw.CPU.Threads, healthLoadPerCoreWarn),
 				fmt.Sprintf("Load %.1f exceeds %.0f× the %s", hw.Load[0], healthLoadPerCoreWarn, countEN(hw.CPU.Threads, "thread", "threads")))
 		}
 	}
 
-	for _, n := range hw.Network {
+	for i, n := range hw.Network {
+		p := fmt.Sprintf("network/%d/", i)
 		if n.OperState != "" && n.OperState != "up" && n.OperState != "unknown" {
 			// Standard practice (Zabbix / LibreNMS): a port that is
 			// administratively up but has no link is an incident; an
@@ -562,35 +750,38 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 			// traffic", which separates the two cases almost as well.
 			adminUp := n.AdminState == "up" || (n.AdminState == "" && (n.RxBytes > 0 || n.TxBytes > 0))
 			if adminUp {
-				warn.add("nic:"+n.Name+":link", nicLinkZh(n.Name, n.OperState), fmt.Sprintf("NIC %s link %s", n.Name, n.OperState))
+				warnOn(p+"link", "nic:"+n.Name+":link", nicLinkZh(n.Name, n.OperState), fmt.Sprintf("NIC %s link %s", n.Name, n.OperState))
 			}
 			continue
 		}
 		if n.SpeedMbps > 0 && n.SpeedMbps < healthLinkExpectedMbps {
-			warn.add("nic:"+n.Name+":speed", fmt.Sprintf("网卡 %s 协商速率仅 %d Mbps", n.Name, n.SpeedMbps), fmt.Sprintf("NIC %s negotiated only %d Mbps", n.Name, n.SpeedMbps))
+			warnOn(p+"speed", "nic:"+n.Name+":speed", fmt.Sprintf("网卡 %s 协商速率仅 %d Mbps", n.Name, n.SpeedMbps), fmt.Sprintf("NIC %s negotiated only %d Mbps", n.Name, n.SpeedMbps))
 		}
 		if n.Duplex == "half" {
-			warn.add("nic:"+n.Name+":duplex", fmt.Sprintf("网卡 %s 半双工", n.Name), fmt.Sprintf("NIC %s is half duplex", n.Name))
+			warnOn(p+"duplex", "nic:"+n.Name+":duplex", fmt.Sprintf("网卡 %s 半双工", n.Name), fmt.Sprintf("NIC %s is half duplex", n.Name))
 		}
 		if n.ErrRecent >= healthNICErrRecentWarn {
-			warn.add("nic:"+n.Name+":errors", fmt.Sprintf("网卡 %s 错误持续增加：近 20 分钟 +%d（累计 %d）", n.Name, n.ErrRecent, n.RxErrors+n.TxErrors),
+			warnOn(p+"errors", "nic:"+n.Name+":errors", fmt.Sprintf("网卡 %s 错误持续增加：近 20 分钟 +%d（累计 %d）", n.Name, n.ErrRecent, n.RxErrors+n.TxErrors),
 				fmt.Sprintf("NIC %s errors rising: +%d in 20 min (%d total)", n.Name, n.ErrRecent, n.RxErrors+n.TxErrors))
 		}
 	}
 
 	for gi, g := range hw.GPUs {
 		if g.TempC >= healthTempWarnC {
-			warn.add(fmt.Sprintf("gpu:%d:temp", gi), fmt.Sprintf("GPU %s 温度 %.0f℃", g.Name, g.TempC), fmt.Sprintf("GPU %s temperature %.0f°C", g.Name, g.TempC))
+			warnOn(fmt.Sprintf("gpus/%d/temp", gi), fmt.Sprintf("gpu:%d:temp", gi), fmt.Sprintf("GPU %s 温度 %.0f℃", g.Name, g.TempC), fmt.Sprintf("GPU %s temperature %.0f°C", g.Name, g.TempC))
 		}
 	}
 
 	if hw.System != nil && hw.System.RebootRequired {
-		warn.add("reboot-required", "系统等待重启以完成更新", "Reboot required to finish updates")
+		warnOn("system/reboot", "reboot-required", "系统等待重启以完成更新", "Reboot required to finish updates")
 	}
 
 	critKey, critZh, critEn := crit.sorted()
 	warnKey, warnZh, warnEn := warn.sorted()
 	res := healthResult{Issues: append(critZh, warnZh...), IssuesEN: append(critEn, warnEn...), Keys: append(critKey, warnKey...), Critical: len(critZh)}
+	if len(marks) > 0 {
+		res.Marks = marks
+	}
 	// A failing backplane can report hundreds of issues: the list stops at
 	// healthMaxIssues, its last line saying how many more there are.
 	if len(res.Issues) > healthMaxIssues {
@@ -612,11 +803,35 @@ func evaluateHealth(hw *HardwareInfo, now time.Time) healthResult {
 	return res
 }
 
-func sensorReading(s Sensor) string {
+// sensorReading is a sensor's reading as an issue quotes it: the BMC's text
+// for a discrete sensor, else the value with its unit ("92℃", "10.9 V").
+func sensorReading(s Sensor, zh bool) string {
 	if s.Text != "" {
 		return s.Text
 	}
-	return fmt.Sprintf("%.4g %s", s.Value, s.Unit)
+	v := strconv.FormatFloat(math.Round(s.Value*1000)/1000, 'f', -1, 64) // 12000 RPM, not 1.2e+04
+	switch s.Unit {
+	case "C":
+		if zh {
+			return v + "℃"
+		}
+		return v + "°C"
+	case "":
+		return v
+	}
+	return v + " " + s.Unit
+}
+
+// bmcLevel: `ipmitool sdr elist` names the side of the threshold crossed
+// (lnr / unr, lcr / ucr, lnc / unc); agents before 1.1.1 pass that on.
+func bmcLevel(status string) string {
+	if len(status) == 3 && (status[0] == 'l' || status[0] == 'u') {
+		switch status[1:] {
+		case "nr", "cr", "nc":
+			return status[1:]
+		}
+	}
+	return status
 }
 
 func ipmiKindZh(kind string) string {
@@ -633,6 +848,8 @@ func ipmiKindZh(kind string) string {
 		return "电流"
 	case "psu":
 		return "电源"
+	case "state":
+		return "部件"
 	}
 	return "传感器"
 }
@@ -651,6 +868,8 @@ func ipmiKindEn(kind string) string {
 		return "Current"
 	case "psu":
 		return "PSU"
+	case "state":
+		return "Component"
 	}
 	return "Sensor"
 }

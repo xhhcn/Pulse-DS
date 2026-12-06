@@ -1994,6 +1994,16 @@ func handleListMetrics(store *Store, w http.ResponseWriter, r *http.Request) {
 		metrics = one
 	}
 
+	// Each served snapshot carries the server's verdict on its readings, so
+	// the hardware tab colours them as the issue list judges them. Every
+	// call builds its own copies (Store.List decodes them afresh, the public
+	// view clones them), so nothing shared is written.
+	for i := range metrics {
+		if hw := metrics[i].Hardware; hw != nil {
+			hw.Marks = evaluateHealth(hw, time.Now()).Marks
+		}
+	}
+
 	// ?view=hardware answers with the hardware inventories only ({id,
 	// hardware} for each system that has one): the dashboard fetches them
 	// once after it loads, so a dialog opens complete. Same checks and
@@ -3680,6 +3690,7 @@ func applyHardware(metric *SystemMetric, incoming *HardwareInfo, existing *Syste
 			prev = existing.Hardware
 		}
 		carryCounters(incoming, prev, time.Now())
+		incoming.Marks = nil // the server's, worked out when a snapshot is served
 		metric.Hardware = incoming
 	} else if existing != nil {
 		metric.Hardware = existing.Hardware

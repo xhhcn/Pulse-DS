@@ -111,17 +111,64 @@ func collectCPUHardware() *CPUHardware {
 	if khz, ok := readInt("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"); ok && khz > 0 {
 		cpu.MaxMHz = float64(khz) / 1000
 	}
-	// Largest cache level exposed by cpu0 (L3 on anything modern).
-	for _, idx := range []string{"index3", "index2"} {
-		if sz := readFile("/sys/devices/system/cpu/cpu0/cache/" + idx + "/size"); sz != "" {
-			cpu.L3Cache = sz
-			break
-		}
+	// The L3 cache: its size, and on a dedicated server how many there are
+	// (one per socket, or one per CCX on AMD). A virtual machine's cache
+	// topology is whatever its hypervisor made up.
+	var l3n int
+	cpu.L3Cache, l3n = l3Caches("/sys/devices/system/cpu")
+	if l3n > 1 && getVirtualizationType() == "DS" {
+		cpu.L3Instances = l3n
 	}
 	if cpu.Threads == 0 && cpu.Model == "" {
 		return nil
 	}
 	return cpu
+}
+
+// l3Caches reads the L3 caches under root (/sys/devices/system/cpu): the
+// size of one as the kernel prints it ("16384K") and how many separate ones
+// there are, told apart by the CPUs sharing each. Caches of unequal sizes (a
+// Ryzen X3D's stacked die beside a plain one) are given as one, their sum. A
+// CPU without an L3 reports none, rather than its L2 under the wrong name.
+func l3Caches(root string) (string, int) {
+	dirs, _ := filepath.Glob(filepath.Join(root, "cpu[0-9]*", "cache", "index[0-9]*"))
+	seen := map[string]bool{}
+	var sizes []string
+	for _, dir := range dirs {
+		if readFile(filepath.Join(dir, "level")) != "3" || readFile(filepath.Join(dir, "type")) == "Instruction" {
+			continue
+		}
+		size := readFile(filepath.Join(dir, "size"))
+		if size == "" {
+			continue
+		}
+		shared := readFile(filepath.Join(dir, "shared_cpu_list"))
+		if shared == "" {
+			return size, 0 // no way to tell one cache from another
+		}
+		if !seen[shared] {
+			seen[shared] = true
+			sizes = append(sizes, size)
+		}
+	}
+	if len(sizes) == 0 {
+		return "", 0
+	}
+	for _, sz := range sizes[1:] {
+		if sz == sizes[0] {
+			continue
+		}
+		var kib int64
+		for _, sz := range sizes {
+			v, err := strconv.ParseInt(strings.TrimSuffix(sz, "K"), 10, 64)
+			if err != nil {
+				return sizes[0], 0
+			}
+			kib += v
+		}
+		return strconv.FormatInt(kib, 10) + "K", 1
+	}
+	return sizes[0], len(sizes)
 }
 
 // collectMemoryHardware reads the memory's size, its ECC counters and its
@@ -268,7 +315,7 @@ func collectDisks(now time.Time) []DiskHardware {
 		}
 		// IO rates from the previous sample of /proc/diskstats.
 		if cur, ok := stats[name]; ok {
-			if prev, ok := hwPrevDisk[name]; ok && elapsed > 0 {
+			if prev, ok := hwPrevDisk[name]; ok && elapsed > 0 && cur.atLeast(prev) {
 				d.ReadIOPS = float64(cur.readIOs-prev.readIOs) / elapsed
 				d.WriteIOPS = float64(cur.writeIOs-prev.writeIOs) / elapsed
 				d.ReadMBps = float64(cur.readSectors-prev.readSectors) * 512 / 1e6 / elapsed
@@ -280,10 +327,19 @@ func collectDisks(now time.Time) []DiskHardware {
 			}
 			hwPrevDisk[name] = cur
 		}
-		if cached, ok := hwSmartCache[name]; ok && !refreshSMART {
+		cached, ok := hwSmartCache[name]
+		if ok && d.Serial != "" && cached.Serial != "" && d.Serial != cached.Serial {
+			ok = false // another drive under the same name: read it now
+		}
+		if ok && !refreshSMART {
 			copySMART(&d, cached)
 		} else {
-			applySMART(&d, "/dev/"+d.Device)
+			fresh := d
+			if applySMART(&fresh, "/dev/"+d.Device) || !ok {
+				d = fresh
+			} else {
+				copySMART(&d, cached) // asleep, or no answer this time: what it said last
+			}
 			hwSmartCache[name] = d
 		}
 		disks = append(disks, d)
@@ -386,9 +442,13 @@ func guestVolume(device, mount string) bool {
 // ---------------------------------------------------------------- RAID / ZFS
 
 var (
-	mdHeaderRe   = regexp.MustCompile(`^(md\d+)\s*:\s*(\w+)\s+(?:\(auto-read-only\)\s+)?(?:(raid\d+|linear|multipath|faulty)\s+)?`)
+	mdHeaderRe   = regexp.MustCompile(`^(md\d+)\s*:\s*(\w+)\s+(?:\((?:auto-)?read-only\)\s+)?(?:(raid\d+|linear|multipath|faulty)\s+)?`)
 	mdStatusRe   = regexp.MustCompile(`\[(\d+)/(\d+)\]\s+\[([U_]+)\]`)
-	mdProgressRe = regexp.MustCompile(`(?:recovery|resync|reshape|check)\s*=\s*([\d.]+)%`)
+	mdProgressRe = regexp.MustCompile(`(recovery|resync|reshape|check)\s*=\s*([\d.]+)%`)
+	// "super external:imsm" (or :ddf) heads a container: Intel RST / VROC
+	// or DDF metadata holding the member disks. It is inactive by design;
+	// its arrays ("super external:/md127/0") are listed on their own.
+	mdContainerRe = regexp.MustCompile(`\bsuper external:[^/\s]`)
 )
 
 // parseMdstat reads /proc/mdstat, e.g.
@@ -408,18 +468,29 @@ func parseMdstat(text string) []RAIDArray {
 			continue
 		}
 		arr := RAIDArray{Name: m[1], State: m[2], Level: m[3]}
+		container := false
 		// Status and progress live on the following lines until a blank one.
 		for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+			if mdContainerRe.MatchString(lines[j]) {
+				container = true
+			}
 			if s := mdStatusRe.FindStringSubmatch(lines[j]); s != nil {
 				arr.DisksTotal, _ = strconv.Atoi(s[1])
 				arr.DisksActive, _ = strconv.Atoi(s[2])
 				arr.Degraded = strings.Contains(s[3], "_") || arr.DisksActive < arr.DisksTotal
 			}
+			// The kernel names what is running: "recovery" rebuilds a member,
+			// "resync" and "check" read the array through (a repair shows as
+			// a resync), "reshape" changes its layout.
 			if p := mdProgressRe.FindStringSubmatch(lines[j]); p != nil {
-				if v, err := strconv.ParseFloat(p[1], 64); err == nil {
+				if v, err := strconv.ParseFloat(p[2], 64); err == nil {
 					arr.RebuildPct = &v
+					arr.Sync = p[1]
 				}
 			}
+		}
+		if container {
+			continue
 		}
 		if arr.State == "inactive" {
 			arr.Degraded = true
@@ -432,25 +503,58 @@ func parseMdstat(text string) []RAIDArray {
 // collectZFS reads `zpool status` (errors, layout, disks, resilver); where
 // that cannot be read, `zpool list` for names and health as before.
 func collectZFS() []ZFSPool {
-	for _, args := range [][]string{{"status", "-p"}, {"status"}} {
-		if out, ok := runCmd("zpool", args...); ok {
-			if pools := parseZpoolStatus(string(out)); len(pools) > 0 {
-				return pools
+	pools := func() []ZFSPool {
+		for _, args := range [][]string{{"status", "-p"}, {"status"}} {
+			if out, ok := runCmd("zpool", args...); ok {
+				if pools := parseZpoolStatus(string(out)); len(pools) > 0 {
+					return pools
+				}
 			}
 		}
-	}
-	out, ok := runCmd("zpool", "list", "-H", "-o", "name,health")
-	if !ok {
-		return nil
-	}
-	var pools []ZFSPool
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 2 {
-			pools = append(pools, ZFSPool{Name: f[0], State: strings.ToUpper(f[1])})
+		out, ok := runCmd("zpool", "list", "-H", "-o", "name,health")
+		if !ok {
+			return nil
+		}
+		var pools []ZFSPool
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				pools = append(pools, ZFSPool{Name: f[0], State: strings.ToUpper(f[1])})
+			}
+		}
+		return pools
+	}()
+	if len(pools) > 0 {
+		if out, ok := runCmd("zpool", "list", "-Hp", "-o", "name,size,allocated,capacity"); ok {
+			applyZpoolList(string(out), pools)
 		}
 	}
 	return pools
+}
+
+// applyZpoolList adds each pool's size, allocation and fill level from
+// `zpool list -Hp -o name,size,allocated,capacity` (tab-separated, exact
+// bytes). A dataset's free space is the pool's, so a filesystem on it
+// looks nearly empty while its neighbours' volumes fill the pool: only
+// the pool says how full it is.
+func applyZpoolList(text string, pools []ZFSPool) {
+	for _, line := range strings.Split(text, "\n") {
+		f := strings.Split(strings.TrimSpace(line), "\t")
+		if len(f) < 4 {
+			continue
+		}
+		size, err1 := strconv.ParseUint(f[1], 10, 64)
+		alloc, err2 := strconv.ParseUint(f[2], 10, 64)
+		capPct, err3 := strconv.ParseFloat(strings.TrimSuffix(f[3], "%"), 64)
+		if err1 != nil || err2 != nil || err3 != nil || size == 0 {
+			continue
+		}
+		for i := range pools {
+			if pools[i].Name == f[0] {
+				pools[i].SizeBytes, pools[i].AllocBytes, pools[i].CapPct = size, alloc, capPct
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------- sensors
@@ -478,6 +582,11 @@ func collectSensors() []Sensor {
 			}
 			raw, ok := readInt(filepath.Join(dir, n))
 			if !ok {
+				continue
+			}
+			// A temperature input nothing is wired to reads 0, or a floating
+			// register's -128 / +127 °C (a Super I/O chip's spare AUXTIN).
+			if kind == "temp" && (raw <= 0 || raw >= 125000) {
 				continue
 			}
 			base := strings.TrimSuffix(n, "_input")
@@ -535,12 +644,20 @@ func collectNetInterfaces(now time.Time) []NetInterface {
 		}
 		base := filepath.Join("/sys/class/net", name)
 		_, physical := os.Stat(filepath.Join(base, "device"))
-		isBond := strings.HasPrefix(name, "bond")
-		if physical != nil && !isBond {
+		// A bond, whatever its name, has a bonding directory; the
+		// bonding_masters file beside the interfaces is none.
+		_, bonding := os.Stat(filepath.Join(base, "bonding"))
+		if physical != nil && bonding != nil {
 			continue // veth, docker bridges, tunnels
 		}
 		n := NetInterface{Name: name, SpeedMbps: -1, Duplex: readFile(filepath.Join(base, "duplex")), OperState: readFile(filepath.Join(base, "operstate"))}
 		n.AdminState = adminState(readFile(filepath.Join(base, "flags")))
+		if mac := strings.ToLower(readFile(filepath.Join(base, "address"))); mac != "" && mac != "00:00:00:00:00:00" {
+			n.MAC = mac
+		}
+		if physical == nil {
+			n.Model = nicModel(filepath.Join(base, "device"))
+		}
 		if v, ok := readInt(filepath.Join(base, "speed")); ok && v > 0 {
 			n.SpeedMbps = int(v)
 		}
@@ -673,6 +790,28 @@ func parsePCIIDs(r interface{ Read([]byte) (int, error) }) {
 	}
 }
 
+// nicModel names a port's controller: by its PCI ids ("Intel I210 Gigabit
+// Network Connection"), or by its driver ("igb", "virtio_net", "r8152")
+// where those say nothing (no pci.ids on the machine) or it is no PCI
+// device (virtio, USB).
+func nicModel(dev string) string {
+	if sub, err := os.Readlink(filepath.Join(dev, "subsystem")); err == nil && filepath.Base(sub) == "pci" {
+		vendor, device := readFile(filepath.Join(dev, "vendor")), readFile(filepath.Join(dev, "device"))
+		if vendor != "" && device != "" {
+			if name := pciName(vendor, device); !pciRawIDRe.MatchString(name) {
+				return name
+			}
+		}
+	}
+	if drv, err := os.Readlink(filepath.Join(dev, "driver")); err == nil {
+		return filepath.Base(drv)
+	}
+	return ""
+}
+
+// pciRawIDRe matches what pciName gives back for an adapter it cannot name.
+var pciRawIDRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{4}$`)
+
 // pciName renders "0x1a03"/"0x2000" as "ASPEED Technology ASPEED Graphics Family".
 func pciName(vendor, device string) string {
 	pciIDsOnce.Do(loadPCIIDs)
@@ -736,10 +875,16 @@ func shortVendor(v string) string {
 // kernel exposes /dev/ipmi0, the sensor data record is read every
 // ipmiInterval and folded into the sensor list; otherwise nothing happens.
 
-const ipmiInterval = 5 * time.Minute
+const (
+	ipmiInterval = 5 * time.Minute
+	// Reading the whole sensor repository through the BMC's system
+	// interface takes a big server's BMC well over the 8 s other tools get.
+	ipmiCmdTimeout = 45 * time.Second
+)
 
 var (
-	ipmiAt    time.Time
+	ipmiAt    time.Time // last attempt
+	ipmiOKAt  time.Time // last complete read
 	ipmiCache []Sensor
 )
 
@@ -748,7 +893,6 @@ func collectIPMI(now time.Time) []Sensor {
 		return ipmiCache
 	}
 	ipmiAt = now
-	ipmiCache = nil
 	present := false
 	for _, dev := range []string{"/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0"} {
 		if _, err := os.Stat(dev); err == nil {
@@ -757,83 +901,258 @@ func collectIPMI(now time.Time) []Sensor {
 		}
 	}
 	if !present {
+		ipmiCache = nil
 		return nil
 	}
-	if out, ok := runCmd("ipmitool", "-c", "sdr", "elist"); ok {
-		ipmiCache = parseIPMISDR(string(out))
+	if out, ok := runCmdFor(ipmiCmdTimeout, "ipmitool", "-c", "sdr", "elist"); ok {
+		ipmiCache, ipmiOKAt = parseIPMISDR(string(out)), now
+	} else if now.Sub(ipmiOKAt) > 2*ipmiInterval {
+		// One read that fails (a BMC busy or resetting) keeps the last
+		// readings rather than dropping them and every alert on them; a BMC
+		// that stays silent has nothing current to say.
+		ipmiCache = nil
 	}
 	return ipmiCache
 }
 
-// parseIPMISDR reads `ipmitool -c sdr elist` CSV. Analog sensors come as
-// four fields, discrete ones as five:
+// parseIPMISDR reads `ipmitool -c sdr elist` CSV. Threshold sensors come as
+// four fields (name, reading, unit, the threshold crossed), discrete ones
+// as five or more (name, sensor number, "ok", entity, the states
+// asserted):
 //
 //	CPU Temp,29,degrees C,ok
 //	FAN1,4800,RPM,ok
+//	FAN2,300,RPM,lcr
 //	12V,12.448,Volts,ok
 //	FAN4,,,ns
 //	PS1 Status,c8h,ok,10.1,Presence detected
+//	PS2 Status,c9h,ok,10.2,Presence detected, Power Supply AC lost
 //	Chassis Intru,AAh,ok,23.1,
+//
+// A discrete sensor has no thresholds, so ipmitool calls each one "ok";
+// its states say how it is (ipmiStateLevel). A power supply is listed
+// always, a redundancy sensor too, anything else only when in trouble.
+// HP's BMCs put an analog reading in some discrete sensors, which ipmitool
+// prints in place of the sensor number (name, reading, unit, "ok", entity,
+// the states asserted):
+//
+//	Power Supply 1,75,Watts,ok,10.1,Presence detected
+//
+// Names the BMC gives to more than one sensor (Dell's "Temp" for each CPU)
+// are numbered in the order the BMC lists them.
 func parseIPMISDR(text string) []Sensor {
-	var out []Sensor
-	kindOf := func(unit string) (string, string) {
-		switch u := strings.ToLower(strings.TrimSpace(unit)); {
-		case strings.Contains(u, "degrees c"):
-			return "temp", "C"
-		case u == "rpm":
-			return "fan", "RPM"
-		case u == "volts":
-			return "volt", "V"
-		case u == "watts":
-			return "power", "W"
-		case u == "amps":
-			return "current", "A"
-		}
-		return "", ""
-	}
+	// Some BMCs give one name to many sensors: Dell's "Temp" for each CPU,
+	// "Status" for each CPU and power supply. A discrete row carries its
+	// entity, which tells them apart ("Status (PSU 2)"); a threshold row
+	// does not, so those are numbered in the BMC's order, counting the ones
+	// without a reading too, so a number stays with its sensor.
+	var rows [][]string
+	names, thresholdNames := map[string]int{}, map[string]int{}
 	for _, line := range strings.Split(text, "\n") {
 		f := strings.Split(strings.TrimSpace(line), ",")
 		if len(f) < 4 {
 			continue
 		}
 		name := strings.TrimSpace(f[0])
-		if len(f) == 4 { // analog: name, value, unit, status
-			status := strings.ToLower(strings.TrimSpace(f[3]))
-			if status == "ns" || strings.TrimSpace(f[1]) == "" {
-				continue
-			}
-			kind, unit := kindOf(f[2])
-			if kind == "" {
-				continue
-			}
-			v, err := strconv.ParseFloat(strings.TrimSpace(f[1]), 64)
-			if err != nil {
-				continue
-			}
-			out = append(out, Sensor{Chip: "ipmi", Label: name, Kind: kind, Value: v, Unit: unit, Status: status})
-			continue
+		names[name]++
+		if len(f) == 4 {
+			thresholdNames[name]++
 		}
-		// discrete: name, sensor id, status, entity, reading text
-		status := strings.ToLower(strings.TrimSpace(f[2]))
-		reading := strings.TrimSpace(strings.Join(f[4:], ","))
-		lower := strings.ToLower(reading)
-		if status == "ns" || reading == "" || lower == "no reading" || lower == "disabled" {
-			continue
+		rows = append(rows, f)
+	}
+	nth := map[string]int{}
+	var out []Sensor
+	for _, f := range rows {
+		name := strings.TrimSpace(f[0])
+		label := name
+		if len(f) == 4 && thresholdNames[name] > 1 {
+			nth[name]++
+			label = name + " " + strconv.Itoa(nth[name])
+		} else if len(f) > 4 && names[name] > 1 {
+			label = name + " (" + ipmiEntityLabel(strings.TrimSpace(f[ipmiEntityAt(f)])) + ")"
 		}
-		if strings.Contains(strings.ToLower(name), "ps") || strings.Contains(lower, "power supply") || strings.Contains(lower, "presence") {
-			out = append(out, Sensor{Chip: "ipmi", Label: name, Kind: "psu", Text: reading, Status: status})
-			continue
-		}
-		// Older ipmitool builds put "3500 RPM" style readings here too.
-		if fields := strings.Fields(reading); len(fields) >= 2 {
-			if kind, unit := kindOf(strings.Join(fields[1:], " ")); kind != "" {
-				if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
-					out = append(out, Sensor{Chip: "ipmi", Label: name, Kind: kind, Value: v, Unit: unit, Status: status})
-				}
-			}
+		if s, ok := ipmiSensor(f, name, label); ok {
+			out = append(out, s)
 		}
 	}
 	return out
+}
+
+// ipmiPSUNameRe: a power supply named as one, for a BMC that does not file
+// it under entity 10 (power supply).
+var ipmiPSUNameRe = regexp.MustCompile(`(?i)^(ps|psu|pws)[ _-]?\d|power ?supply`)
+
+// ipmiEntities: short names for the IPMI entity ids sensors are filed under.
+var ipmiEntities = map[string]string{
+	"3": "CPU", "4": "Disk", "7": "Board", "8": "DIMM", "10": "PSU", "11": "Card", "15": "Backplane",
+	"19": "Power unit", "23": "Chassis", "26": "Drive bay", "29": "Fan", "30": "Cooling", "32": "DIMM",
+	"40": "Battery", "55": "Inlet",
+}
+
+// ipmiEntityRe: an entity id and instance as `sdr elist` prints them.
+var ipmiEntityRe = regexp.MustCompile(`^\d+\.\d+$`)
+
+// ipmiEntityAt: the field of a discrete row that holds its entity, one
+// further on when the row carries an analog reading (HP).
+func ipmiEntityAt(f []string) int {
+	if len(f) > 5 && !ipmiEntityRe.MatchString(strings.TrimSpace(f[3])) && ipmiEntityRe.MatchString(strings.TrimSpace(f[4])) {
+		return 4
+	}
+	return 3
+}
+
+// ipmiEntityLabel renders an entity ("10.2") as "PSU 2", or as it is.
+func ipmiEntityLabel(entity string) string {
+	id, inst, ok := strings.Cut(entity, ".")
+	if name, known := ipmiEntities[id]; ok && known {
+		return name + " " + inst
+	}
+	return entity
+}
+
+func ipmiKindOf(unit string) (string, string) {
+	switch u := strings.ToLower(strings.TrimSpace(unit)); {
+	case strings.Contains(u, "degrees c"):
+		return "temp", "C"
+	case u == "rpm":
+		return "fan", "RPM"
+	case u == "volts":
+		return "volt", "V"
+	case u == "watts":
+		return "power", "W"
+	case u == "amps":
+		return "current", "A"
+	}
+	return "", ""
+}
+
+// ipmiSensor turns one CSV row into a sensor, or reports there is none to
+// list: no reading, a unit that is no measurement, a discrete sensor with
+// nothing wrong (other than a power supply or a redundancy sensor).
+func ipmiSensor(f []string, name, label string) (Sensor, bool) {
+	if len(f) == 4 { // threshold: name, value, unit, status
+		status := ipmiThresholdStatus(strings.ToLower(strings.TrimSpace(f[3])))
+		if status == "ns" || strings.TrimSpace(f[1]) == "" {
+			return Sensor{}, false
+		}
+		kind, unit := ipmiKindOf(f[2])
+		if kind == "" {
+			return Sensor{}, false
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(f[1]), 64)
+		if err != nil {
+			return Sensor{}, false
+		}
+		return Sensor{Chip: "ipmi", Label: label, Kind: kind, Value: v, Unit: unit, Status: status}, true
+	}
+	if ipmiEntityAt(f) == 4 { // discrete with an analog reading (HP): a measurement
+		status := strings.ToLower(strings.TrimSpace(f[3]))
+		if level := ipmiStateLevel(strings.Join(f[5:], ",")); level != "" {
+			status = level
+		}
+		kind, unit := ipmiKindOf(f[2])
+		v, err := strconv.ParseFloat(strings.TrimSpace(f[1]), 64)
+		if kind == "" || err != nil {
+			return Sensor{}, false
+		}
+		return Sensor{Chip: "ipmi", Label: label, Kind: kind, Value: v, Unit: unit, Status: status}, true
+	}
+	// discrete: name, sensor number, status, entity, the states asserted
+	status := strings.ToLower(strings.TrimSpace(f[2]))
+	reading := strings.TrimSpace(strings.Join(f[4:], ","))
+	lower := strings.ToLower(reading)
+	if status == "ns" || reading == "" || lower == "no reading" || lower == "disabled" {
+		return Sensor{}, false
+	}
+	if level := ipmiStateLevel(reading); level != "" {
+		status = level
+	}
+	if entity := strings.TrimSpace(f[3]); strings.HasPrefix(entity, "10.") || ipmiPSUNameRe.MatchString(name) {
+		return Sensor{Chip: "ipmi", Label: label, Kind: "psu", Text: reading, Status: status}, true
+	}
+	if status == "cr" || status == "nc" || strings.Contains(lower, "redundan") {
+		return Sensor{Chip: "ipmi", Label: label, Kind: "state", Text: reading, Status: status}, true
+	}
+	// Older ipmitool builds put "3500 RPM" style readings here too.
+	if fields := strings.Fields(reading); len(fields) >= 2 {
+		if kind, unit := ipmiKindOf(strings.Join(fields[1:], " ")); kind != "" {
+			if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
+				return Sensor{Chip: "ipmi", Label: label, Kind: kind, Value: v, Unit: unit, Status: status}, true
+			}
+		}
+	}
+	return Sensor{}, false
+}
+
+// ipmiThresholdStatus: `sdr elist` names the side of the threshold crossed
+// (lnr/unr non-recoverable, lcr/ucr critical, lnc/unc non-critical, below or
+// above); the reading beside it says which side, so only the level is kept.
+func ipmiThresholdStatus(s string) string {
+	switch s {
+	case "lnr", "unr":
+		return "nr"
+	case "lcr", "ucr":
+		return "cr"
+	case "lnc", "unc":
+		return "nc"
+	}
+	return s
+}
+
+// ipmiStateGrades grades the states a discrete sensor can assert, as
+// ipmitool names them (IPMI 2.0 sensor-specific and generic offsets):
+// "cr" a failure, "nc" a warning. Anything else (Presence detected, Drive
+// Present, Fully Redundant, Transition to OK ...) says nothing is wrong.
+var ipmiStateGrades = map[string]string{
+	// power supply, power unit
+	"failure detected": "cr", "power supply ac lost": "cr", "ac lost or out-of-range": "cr", "ac lost": "cr",
+	"predictive failure": "nc", "ac out-of-range but present": "nc", "config error": "nc",
+	"config error: vendor mismatch": "nc", "config error: revision mismatch": "nc", "config error: processor missing": "nc",
+	"config error: power supply rating mismatch": "nc", "config error: voltage rating mismatch": "nc",
+	"soft-power control failure": "nc", "soft power control failure": "nc",
+	// redundancy (power supplies, fans)
+	"redundancy lost": "cr", "non-redundant: insufficient resources": "cr",
+	"redundancy degraded": "nc", "redundancy degraded from fully redundant": "nc", "redundancy degraded from non-redundant": "nc",
+	"non-redundant: sufficient from redundant": "nc", "non-redundant: sufficient from insufficient": "nc",
+	// processor
+	"ierr": "cr", "thermal trip": "cr", "frb1/bist failure": "cr", "frb2/hang in post failure": "cr",
+	"frb3/processor startup/init failure": "cr", "sm bios uncorrectable cpu-complex error": "cr",
+	"uncorrectable machine check exception": "cr", "configuration error": "nc", "throttled": "nc",
+	"correctable machine check error": "nc",
+	// memory
+	"uncorrectable ecc": "cr", "parity": "cr", "memory scrub failed": "cr", "memory device disabled": "cr",
+	"critical overtemperature": "cr", "correctable ecc": "nc", "correctable ecc logging limit reached": "nc",
+	// drive slot
+	"drive fault": "cr", "in failed array": "cr", "rebuild aborted": "cr",
+	"in critical array": "nc", "rebuild in progress": "nc",
+	// physical security, event log, buses
+	"general chassis intrusion": "nc", "drive bay intrusion": "nc", "i/o card area intrusion": "nc",
+	"processor area intrusion": "nc", "fan area intrusion": "nc", "system unplugged from lan": "nc",
+	"log full": "nc", "bus uncorrectable error": "cr", "bus fatal error": "cr", "fatal nmi": "cr",
+	"undetermined system hardware failure": "cr",
+	// generic severity, availability and digital states
+	"transition to critical from less severe": "cr", "transition to critical from non-recoverable": "cr",
+	"transition to non-recoverable from less severe": "cr", "transition to non-recoverable": "cr",
+	"transition to non-critical from ok": "nc", "transition to non-critical from more severe": "nc",
+	"transition to degraded": "nc", "install error": "nc", "predictive failure asserted": "nc",
+	"limit exceeded": "nc", "performance lags": "nc",
+}
+
+// ipmiStateLevel grades the states a discrete sensor asserts ("Presence
+// detected, Power Supply AC lost"): "cr", "nc" or "" when none is a fault.
+func ipmiStateLevel(states string) string {
+	// The one state with a comma of its own.
+	states = strings.ReplaceAll(strings.ToLower(states), "out-of-range, but present", "out-of-range but present")
+	level := ""
+	for _, st := range strings.Split(states, ",") {
+		switch ipmiStateGrades[strings.TrimSpace(st)] {
+		case "cr":
+			return "cr"
+		case "nc":
+			level = "nc"
+		}
+	}
+	return level
 }
 
 // collectSystemHardware reads the kernel, a pending reboot and the machine's

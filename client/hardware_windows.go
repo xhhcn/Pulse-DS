@@ -81,6 +81,11 @@ func winCPU() *CPUHardware {
 	}
 	if rows[0].L3CacheSize > 0 {
 		c.L3Cache = fmt.Sprintf("%dK", rows[0].L3CacheSize)
+		// Win32_Processor gives each package's L3; a dedicated server with
+		// several has one per socket.
+		if len(rows) > 1 && getVirtualizationType() == "DS" {
+			c.L3Instances = len(rows)
+		}
 	}
 	return c
 }
@@ -109,11 +114,12 @@ func winMemory() *MemoryHardware {
 		Manufacturer         string
 		PartNumber           string
 		DeviceLocator        string
+		BankLabel            string
 		SMBIOSMemoryType     uint16
 		DataWidth            uint16
 		TotalWidth           uint16
 	}
-	if query(&dimms, "SELECT Capacity, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber, DeviceLocator, SMBIOSMemoryType, DataWidth, TotalWidth FROM Win32_PhysicalMemory") {
+	if query(&dimms, "SELECT Capacity, Speed, ConfiguredClockSpeed, Manufacturer, PartNumber, DeviceLocator, BankLabel, SMBIOSMemoryType, DataWidth, TotalWidth FROM Win32_PhysicalMemory") {
 		for _, d := range dimms {
 			if d.Capacity == 0 {
 				continue
@@ -128,8 +134,10 @@ func winMemory() *MemoryHardware {
 				Manufacturer:  strings.TrimSpace(d.Manufacturer),
 				PartNumber:    strings.TrimSpace(d.PartNumber),
 				ECC:           d.DataWidth > 0 && d.TotalWidth > d.DataWidth,
+				bank:          strings.TrimSpace(d.BankLabel),
 			})
 		}
+		nameDIMMSlots(m.DIMMs)
 	}
 	if len(m.DIMMs) == 0 && !m.ECCSupported {
 		return nil // virtual machine: the plain memory_info string is enough
@@ -249,7 +257,7 @@ func winDisks(now time.Time) []DiskHardware {
 				continue
 			}
 			cur := diskSample{readIOs: p.DiskReadsPersec, readSectors: p.DiskReadBytesPersec / 512, writeIOs: p.DiskWritesPersec, writeSectors: p.DiskWriteBytesPersec / 512, ioMs: p.PercentDiskTime / 10000}
-			if prev, ok := hwPrevDisk[d.Device]; ok && elapsed > 0 {
+			if prev, ok := hwPrevDisk[d.Device]; ok && elapsed > 0 && cur.atLeast(prev) {
 				d.ReadIOPS = float64(cur.readIOs-prev.readIOs) / elapsed
 				d.WriteIOPS = float64(cur.writeIOs-prev.writeIOs) / elapsed
 				d.ReadMBps = float64(cur.readSectors-prev.readSectors) * 512 / 1e6 / elapsed

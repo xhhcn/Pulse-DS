@@ -48,6 +48,14 @@ type diskSample struct {
 	readIOs, readSectors, writeIOs, writeSectors, ioMs uint64
 }
 
+// atLeast: whether no counter went back since prev. One that did (another
+// disk under the same name, a counter the driver reset) would otherwise
+// turn into a rate of billions of operations a second.
+func (s diskSample) atLeast(prev diskSample) bool {
+	return s.readIOs >= prev.readIOs && s.readSectors >= prev.readSectors && s.writeIOs >= prev.writeIOs &&
+		s.writeSectors >= prev.writeSectors && s.ioMs >= prev.ioMs
+}
+
 type netSample struct {
 	rx, tx uint64
 }
@@ -94,6 +102,22 @@ func markHardwarePushed(t time.Time) {
 	hwMu.Unlock()
 }
 
+// nameDIMMSlots tells apart slots whose boards give the same locator to
+// several of them (AMD AM4: "DIMM 0" and "DIMM 1" on each channel) by
+// putting the bank in front ("P0 CHANNEL A / DIMM 0").
+func nameDIMMSlots(dimms []DIMMInfo) {
+	seen := map[string]int{}
+	for _, d := range dimms {
+		seen[d.Locator]++
+	}
+	for i := range dimms {
+		d := &dimms[i]
+		if d.bank != "" && d.Locator != "" && seen[d.Locator] > 1 {
+			d.Locator = d.bank + " / " + d.Locator
+		}
+	}
+}
+
 // ---------------------------------------------------------------- helpers
 
 // darwinToolDirs: where a Mac keeps tools outside launchd's PATH, in the order
@@ -101,6 +125,13 @@ func markHardwarePushed(t time.Time) {
 var darwinToolDirs = []string{"/opt/pulse-ds/bin", "/opt/local/sbin", "/opt/local/bin", "/opt/homebrew/sbin", "/opt/homebrew/bin", "/usr/local/sbin", "/usr/local/bin"}
 
 func runCmd(name string, args ...string) ([]byte, bool) {
+	return runCmdFor(hardwareCmdTimeout, name, args...)
+}
+
+// runCmdFor is runCmd with its own time limit. A command that runs out of
+// time has failed, whatever it printed until then: that is only part of
+// the picture (the first half of a BMC's sensor list).
+func runCmdFor(timeout time.Duration, name string, args ...string) ([]byte, bool) {
 	if _, err := exec.LookPath(name); err != nil {
 		// launchd's PATH holds only the system's directories. Look in the
 		// agent's own (install.sh keeps a root-owned copy of Homebrew's
@@ -130,13 +161,16 @@ func runCmd(name string, args ...string) ([]byte, bool) {
 		}
 		name = found
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), hardwareCmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	// On a timeout the whole process group goes (see runCommandOutput).
 	killProcessGroupOnCancel(cmd)
 	cmd.WaitDelay = commandWaitDelay
 	out, err := cmd.Output()
+	if err != nil && ctx.Err() != nil {
+		return nil, false
+	}
 	// smartctl returns non-zero exit codes for informational bits while
 	// still printing a full report; keep the output whenever there is any.
 	if len(out) == 0 && err != nil {
@@ -203,6 +237,16 @@ func collectNvidiaGPUs() []GPUInfo {
 // copySMART carries the cached S.M.A.R.T. fields over to a fresh disk entry
 // (the IO rates are recomputed every cycle from /proc/diskstats).
 func copySMART(dst *DiskHardware, src DiskHardware) {
+	dst.Firmware = src.Firmware
+	if src.Model != "" && (dst.Model == "" || strings.HasPrefix(src.Model, dst.Model)) {
+		dst.Model = src.Model
+	}
+	if dst.Serial == "" {
+		dst.Serial = src.Serial
+	}
+	if src.Type != "" && (dst.Type == "hdd" || dst.Type == "ssd") {
+		dst.Type = src.Type
+	}
 	dst.SMARTStatus = src.SMARTStatus
 	dst.TempC = src.TempC
 	dst.PowerOnHours = src.PowerOnHours
@@ -214,19 +258,32 @@ func copySMART(dst *DiskHardware, src DiskHardware) {
 	dst.WrittenBytes = src.WrittenBytes
 }
 
-// applySMART fills the S.M.A.R.T. fields from `smartctl -j` when smartctl is
-// installed and the device answers (virtual disks usually do not).
-func applySMART(d *DiskHardware, devicePath string) {
-	out, ok := runCmd("smartctl", "-j", "-H", "-A", devicePath)
+// applySMART fills the S.M.A.R.T. fields, and what the drive says of itself
+// (its full model name, serial, firmware and whether it spins), from
+// `smartctl -j` when smartctl is installed and the device answers (virtual
+// disks usually do not). A drive that has spun down is left asleep
+// (-n standby): reading it would wake it every few minutes, and it never
+// could spin down. It reports whether the drive answered.
+func applySMART(d *DiskHardware, devicePath string) bool {
+	out, ok := runCmd("smartctl", "-j", "-n", "standby", "-i", "-H", "-A", devicePath)
 	if !ok {
-		return
+		return false
 	}
-	parseSmartctlJSON(out, d)
+	return parseSmartctlJSON(out, d)
 }
 
-func parseSmartctlJSON(out []byte, d *DiskHardware) {
+// parseSmartctlJSON reads smartctl's JSON report (ATA, NVMe or SCSI/SAS) into
+// d and reports whether it held any S.M.A.R.T. data: a drive asleep, or one
+// that cannot do S.M.A.R.T., answers with its identity at most.
+func parseSmartctlJSON(out []byte, d *DiskHardware) bool {
 	var r struct {
-		SmartStatus *struct {
+		ModelName       string `json:"model_name"`
+		SerialNumber    string `json:"serial_number"`
+		FirmwareVersion string `json:"firmware_version"` // ATA, NVMe
+		SCSIRevision    string `json:"scsi_revision"`    // SCSI / SAS
+		// Revolutions per minute; 0 for a solid-state drive.
+		RotationRate *int `json:"rotation_rate"`
+		SmartStatus  *struct {
 			Passed bool `json:"passed"`
 		} `json:"smart_status"`
 		Temperature *struct {
@@ -253,9 +310,40 @@ func parseSmartctlJSON(out []byte, d *DiskHardware) {
 			PowerOnHours     *int64   `json:"power_on_hours"`
 			DataUnitsWritten *uint64  `json:"data_units_written"`
 		} `json:"nvme_smart_health_information_log"`
+		// SCSI / SAS: the grown defect list is a SAS drive's reallocated
+		// sectors; an SSD's endurance used comes from its Solid State Media
+		// page, as the SCSI field or (smartctl 7.4+) the generic one.
+		SCSIGrownDefects  *int64   `json:"scsi_grown_defect_list"`
+		SCSIEnduranceUsed *float64 `json:"scsi_percentage_used_endurance_indicator"`
+		EnduranceUsed     *struct {
+			CurrentPercent *float64 `json:"current_percent"`
+		} `json:"endurance_used"`
 	}
 	if err := json.Unmarshal(out, &r); err != nil {
-		return
+		return false
+	}
+	if m := strings.Join(strings.Fields(r.ModelName), " "); m != "" && (d.Model == "" || strings.HasPrefix(m, d.Model)) {
+		// lsblk without udev reads the SCSI inquiry, which cuts a SATA
+		// drive's model to 16 characters ("WDC WD40EFRX-68N").
+		d.Model = m
+	}
+	if d.Serial == "" {
+		d.Serial = strings.TrimSpace(r.SerialNumber)
+	}
+	if fw := strings.TrimSpace(r.FirmwareVersion); fw != "" {
+		d.Firmware = fw
+	} else if fw := strings.TrimSpace(r.SCSIRevision); fw != "" {
+		d.Firmware = fw
+	}
+	// The drive knows whether it spins; lsblk guesses from the kernel's
+	// rotational flag, which a RAID controller or a USB bridge often gets
+	// wrong (the disk's temperature limits depend on it).
+	if r.RotationRate != nil && (d.Type == "hdd" || d.Type == "ssd") {
+		if *r.RotationRate == 0 {
+			d.Type = "ssd"
+		} else if *r.RotationRate > 0 {
+			d.Type = "hdd"
+		}
 	}
 	if r.SmartStatus != nil {
 		if r.SmartStatus.Passed {
@@ -305,6 +393,21 @@ func parseSmartctlJSON(out []byte, d *DiskHardware) {
 			d.WrittenBytes = *r.NVMe.DataUnitsWritten * 512000 // spec: units of 1000 × 512 bytes
 		}
 	}
+	if r.SCSIGrownDefects != nil && *r.SCSIGrownDefects >= 0 {
+		v := *r.SCSIGrownDefects
+		d.Reallocated = &v
+	}
+	if r.ATA == nil && r.NVMe == nil && d.WearPct == nil {
+		used := r.SCSIEnduranceUsed
+		if used == nil && r.EnduranceUsed != nil {
+			used = r.EnduranceUsed.CurrentPercent
+		}
+		if used != nil && *used >= 0 && *used <= 255 { // the indicator may pass 100
+			v := *used
+			d.WearPct = &v
+		}
+	}
+	return r.SmartStatus != nil || r.ATA != nil || r.NVMe != nil || r.Temperature != nil || r.PowerOnTime != nil || r.SCSIGrownDefects != nil
 }
 
 // ssdLifeLeft interprets the vendor-specific ATA attributes that express SSD
@@ -327,11 +430,18 @@ func ssdLifeLeft(name string, normalised, raw int64) (float64, bool) {
 	case strings.Contains(n, "drive_life_remaining"), strings.Contains(n, "percent_lifetime_remain"),
 		strings.Contains(n, "remaining_lifetime_perc"), strings.Contains(n, "perc_rated_life_remain"),
 		strings.Contains(n, "ssd_life_left"), strings.Contains(n, "remaining_life"):
+		// The normalised value is the life left. Most vendors repeat it in
+		// the raw value; Crucial and Micron count the life used there
+		// instead (drivedb.h: "norm = max(100-raw,0); raw =
+		// percent_lifetime_used"), so an MX500 at 97 / raw 3 has 97 % left.
+		if raw > 0 && raw < 100 && normalised+raw == 100 {
+			return pct(normalised)
+		}
 		if v, ok := pct(raw); ok && raw > 0 {
 			return v, true
 		}
 		return pct(normalised)
-	case strings.Contains(n, "percent_lifetime_used"), strings.Contains(n, "percentage_used"):
+	case strings.Contains(n, "percent_lifetime_used"), strings.Contains(n, "percentage_used"), strings.Contains(n, "perc_rated_life_used"):
 		if v, ok := pct(raw); ok {
 			return 100 - v, true
 		}

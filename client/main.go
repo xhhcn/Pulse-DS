@@ -161,7 +161,7 @@ const maxPendingTCPingResults = 500
 
 // agentVersion is the release this agent was built for. The dashboard shows
 // it on the hardware tab, so it is bumped together with every release tag.
-const agentVersion = "1.1.0"
+const agentVersion = "1.1.1"
 
 // maxResponseBodyBytes caps how much of any HTTP response from the server (or
 // from the public-IP detection services) the agent is willing to read. A
@@ -4834,6 +4834,13 @@ func getCPUModel() string {
 	virtualCores := 0
 	if err == nil {
 		fmt.Sscanf(strings.TrimSpace(string(output)), "%d", &virtualCores)
+	}
+	// lscpu's "CPU(s)" counts the CPUs present, offline ones too: with SMT
+	// switched off (nosmt) half of them never run.
+	if b, err := os.ReadFile("/sys/devices/system/cpu/online"); err == nil {
+		if online := countCPUList(string(b)); online > 0 && online < virtualCores {
+			virtualCores = online
+		}
 	}
 
 	// ── Cgroup-aware override (LXC / Docker / k8s / podman / nspawn) ──
