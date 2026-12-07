@@ -84,7 +84,7 @@ function ratePair(read: string, write: string): string {
 
 function miniBar(v: number, width = 72): string {
   const p = Math.max(0, Math.min(100, Number(v) || 0));
-  return `<span class="inline-flex items-center gap-2"><span class="meter-track" style="width:${width}px;max-width:${width}px"><span class="meter-fill ${fillClass(p, true)}" style="width:${p.toFixed(0)}%"></span></span><span>${p.toFixed(1)}%</span></span>`;
+  return `<span class="inline-flex items-center gap-2"><span class="meter-track" style="width:${width}px;max-width:${width}px"><span class="meter-fill ${fillClass(p, true)}" style="width:${p.toFixed(0)}%"></span></span><span class="mini-val">${p.toFixed(1)}%</span></span>`;
 }
 
 
@@ -796,7 +796,9 @@ export function renderHardware(s: Server, open: Set<string> = new Set()): string
     const rows = hw.gpus.map((g: any, i: number) => [
       `<span class="font-semibold">${esc(g.name)}</span>`,
       g.util_pct != null && (g.util_pct > 0 || g.mem_total_mb > 0) ? miniBar(g.util_pct) : '—',
-      g.mem_total_mb > 0 ? `${num(g.mem_used_mb, 0)} / ${num(g.mem_total_mb, 0)} MB` : '—',
+      // MiB, as the drivers count it; written as every other memory size is,
+      // used then total in grey, as in the filesystems' table.
+      g.mem_total_mb > 0 ? `${esc(bytes(g.mem_used_mb * 1048576))} <span class="t-3">/ ${esc(bytes(g.mem_total_mb * 1048576))}</span>` : '—',
       g.temp_c > 0 ? `<span class="${toneCls(markOf(hw, `gpus/${i}/temp`))}">${temp(g.temp_c)}</span>` : '—',
     ]);
     out.push(section('hw.gpu', 'zap', hw.gpus.length, table([t('hw.col.device'), t('hw.col.usage'), t('hw.col.memory'), t('hw.col.temp')], rows)));

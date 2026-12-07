@@ -36,6 +36,10 @@
   --radius-sm: 6px;
   --radius: 8px;
   --radius-lg: 10px;
+  /* The slot a percentage stands in wherever percentages stack in a column
+     (the list's readings, right-aligned so the decimal points line up; the
+     hardware tab's bars; a card's figures): "100.0%" at 13 px. */
+  --val-w: 48px;
   /* The page's ground; fields and outline buttons sit on it too, a step
      below the card they are in. DS keeps its cool zinc greys where Beszel's
      are warm: each step has the luminance of Beszel's, so every contrast
@@ -735,7 +739,9 @@ html.kb .switch input:focus-visible + span {
   min-width: 0;
 }
 .meter-val {
-  width: 48px;
+  /* The same slot at every width (a narrower one let "100.0%" run into its
+     bar); the column's name lines up with it. */
+  width: var(--val-w);
   flex-shrink: 0;
   font-size: 13px;
   line-height: 20px;
@@ -744,12 +750,16 @@ html.kb .switch input:focus-visible + span {
   white-space: nowrap;
 }
 /* In the table the figure stands against its bar, right-aligned: the
-   decimal points line up down a column and every figure is the same
-   distance from its bar. (A card is a list of lines and keeps its figures
+   decimal points line up down a column, every figure is the same distance
+   from its bar, and the column's name ends where the figures end (.srv-head).
+   A figure wider than the slot (Firefox sets Inter some 4 % wider, a
+   fallback font more) reaches out on the left, into the column gap, not
+   into its bar. (A card is a list of lines and keeps its figures
    left-aligned with the other values; a phone row sets its own.) */
 @media (min-width: 640px) {
   #monitor-root:not(.layout-cards) .srv-row .meter-val {
-    text-align: right;
+    display: flex;
+    justify-content: flex-end;
   }
 }
 .meter-track {
@@ -1746,9 +1756,11 @@ html.kb .filter-clear:focus-visible {
   --cols: var(--t-name) var(--t-loc) var(--t-os) var(--t-health) var(--t-cpu) var(--t-mem) var(--t-disk) var(--t-net) var(--t-uptime);
   --row-x: 24px;
 }
-/* "LOCATION" and its sort arrow need a little more than "位置" (no more
-   weight than .srv-table, so the rules that leave the column out still win). */
-:where(html[lang='en']) .srv-table { --t-loc: 80px; }
+/* "LOCATION" and its sort arrow need a little more than "位置", and 4 px
+   more again keep the arrow clear of a name that reaches back over the gap
+   ("MEMORY", when the columns between are hidden). No more weight than
+   .srv-table, so the rules that leave the column out still win. */
+:where(html[lang='en']) .srv-table { --t-loc: 84px; }
 /* A list with no release to show (the public view, or agents before 1.1.2)
    gives the system column the mark's width; same weight, same reason. */
 :where(.no-os-rel) .srv-table { --t-os: 44px; }
@@ -1840,6 +1852,36 @@ html.kb .filter-clear:focus-visible {
   .sort-h:hover .sort-arrow {
     display: inline-flex;
   }
+}
+/* CPU, memory and disk: the figures stand right-aligned in their slot, so
+   the name does too, ending where they end, as top and df head their number
+   columns (left-aligned, it sat 15 px left of a "0.0%"). Its arrow follows
+   it as in every column, and keeps its room when hidden, so the name does
+   not move when the arrow shows. English capitals end with their letter
+   spacing; that is taken back, so the last letter ends with the "%". */
+.srv-head > :is(.c-cpu, .c-mem, .c-disk) {
+  /* The slot, then the arrow's gap and the arrow (.sort-h). */
+  width: calc(var(--val-w) + 4px + 14px);
+  justify-content: flex-end;
+}
+.srv-head > :is(.c-cpu, .c-mem, .c-disk) > .sort-h {
+  flex: none;
+  max-width: none;
+}
+.srv-head > :is(.c-cpu, .c-mem, .c-disk) .sort-arrow {
+  display: inline-flex;
+  visibility: hidden;
+}
+.srv-head > :is(.c-cpu, .c-mem, .c-disk) > .sort-h[data-active='true'] .sort-arrow {
+  visibility: visible;
+}
+@media (hover: hover) {
+  .srv-head > :is(.c-cpu, .c-mem, .c-disk) > .sort-h:hover .sort-arrow {
+    visibility: visible;
+  }
+}
+html[lang='en'] .srv-head > :is(.c-cpu, .c-mem, .c-disk) .sort-text {
+  margin-right: -0.04em;
 }
 #systems-body {
   min-height: 0;
@@ -2123,9 +2165,6 @@ html.kb .copy-btn:focus-visible {
   #monitor-root:not(.layout-cards) .srv-name {
     font-size: 13px;
   }
-  #monitor-root:not(.layout-cards) .meter-val {
-    width: 44px;
-  }
 }
 @media (max-width: 767px) {
   .srv-table {
@@ -2299,7 +2338,7 @@ html.kb .copy-btn:focus-visible {
    first): its name, the figure, the bar. */
 #monitor-root.layout-cards .srv-row {
   --card-x: 20px;
-  grid-template-columns: 72px 48px minmax(0, 1fr);
+  grid-template-columns: 72px var(--val-w) minmax(0, 1fr);
   grid-template-areas: none;
   align-content: start;
   align-items: center;
@@ -2680,6 +2719,16 @@ body.modal-open {
 }
 .dtable tr:last-child td {
   border-bottom: 0;
+}
+/* A bar and its figure (a disk's busy time, a filesystem's use, a GPU's
+   load): the figure right-aligned in the list's slot, so the decimal points
+   line up down the column; one wider than the slot reaches out towards the
+   bar, keeping the right edge (.meter-val). */
+.mini-val {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  width: var(--val-w);
 }
 .dtable td .wrap {
   white-space: normal;
