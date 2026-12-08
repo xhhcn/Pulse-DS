@@ -6,8 +6,15 @@ export function clampPct(v: unknown): number {
   return Math.min(100, Math.max(0, n));
 }
 
-export function pct(v: unknown, digits = 1): string {
-  return clampPct(v).toFixed(digits) + '%';
+/**
+ * A usage reading (CPU, memory, disk, a disk's busy time, a GPU's load), to
+ * a tenth of a point. A full one reads "100%": the tenth says nothing there,
+ * and the widest figure is then "88.8%", the width every slot is cut to
+ * (--val-w), as upstream Pulse writes it.
+ */
+export function pct(v: unknown): string {
+  const s = clampPct(v).toFixed(1);
+  return s === '100.0' ? '100%' : `${s}%`;
 }
 
 /**

@@ -1,9 +1,9 @@
 /** Hardware tab + issue list + system summary for the detail dialog. */
 import { esc, attr, sepsHtml, sepsText } from '../core/dom';
-import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, fullStamp, hours, int, linkSpeed, num, plainInt, speedMB, stampText, temp } from '../core/format';
+import { bytes, bytesDecimal, cleanCpuModel, cpuTopology, fullStamp, hours, int, linkSpeed, num, pct, plainInt, speedMB, stampText, temp } from '../core/format';
 import { icon, locationTitle } from '../core/icons';
 import { getLang, t, tn } from '../core/i18n';
-import { fillClass } from './row';
+import { fillClass, fillShows } from './row';
 import type { Server } from './state';
 
 function pill(kind: 'ok' | 'warn' | 'crit' | 'unknown' | 'info', text: string, title = ''): string {
@@ -84,7 +84,7 @@ function ratePair(read: string, write: string): string {
 
 function miniBar(v: number, width = 72): string {
   const p = Math.max(0, Math.min(100, Number(v) || 0));
-  return `<span class="inline-flex items-center gap-2"><span class="meter-track" style="width:${width}px;max-width:${width}px"><span class="meter-fill ${fillClass(p, true)}" style="width:${p.toFixed(0)}%"></span></span><span class="mini-val">${p.toFixed(1)}%</span></span>`;
+  return `<span class="inline-flex items-center gap-2"><span class="meter-track" style="width:${width}px;max-width:${width}px"><span class="meter-fill ${fillClass(p, true)}${fillShows(p) ? ' is-nonzero' : ''}" style="width:${p.toFixed(0)}%"></span></span><span class="mini-val">${pct(p)}</span></span>`;
 }
 
 

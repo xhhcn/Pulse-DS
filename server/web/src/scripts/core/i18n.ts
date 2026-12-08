@@ -114,6 +114,8 @@ const D: Record<string, [string, string]> = {
   'dash.col.location': ['Location', '位置'],
   'dash.col.cpu': ['CPU', 'CPU'],
   'dash.col.memory': ['Memory', '内存'],
+  // A phone row under 390 px (.m-short): "Memory" and a figure do not fit a third of it.
+  'dash.col.memory.short': ['Mem', '内存'],
   'dash.col.disk': ['Disk', '磁盘'],
   'dash.col.net': ['Network', '网络'],
   'dash.col.os': ['OS', '系统'],

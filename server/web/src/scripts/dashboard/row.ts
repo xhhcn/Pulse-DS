@@ -1,6 +1,6 @@
 /** One server row (a table row, a card or a phone row): render and patch in place. */
 import { esc, attr } from '../core/dom';
-import { fullStamp, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
+import { clampPct, fullStamp, pct, sinceShort, speedMiB, uptimeLong, uptimeShort } from '../core/format';
 import { countryCode, flagHtml, icon, locationName, locationTitle, osMarkHtml } from '../core/icons';
 import { getLang, t } from '../core/i18n';
 import type { HealthKey, Server } from './state';
@@ -24,9 +24,16 @@ export function healthPill(s: Server, _size: 'sm' | 'md' = 'sm'): string {
   return `<span class="health-text ${cls}" title="${attr(title)}">${esc(label)}</span>`;
 }
 
-/** A reading's name: out of sight in the table (its heading names it), shown on a card and a phone. */
-function label(text: string): string {
-  return `<span class="m-label"><span>${esc(text)}</span></span>`;
+/**
+ * A reading's name inside its cell (.m-label): out of sight in the table
+ * (its heading names it), shown on a card and a phone. `short`, when it
+ * differs, is what a phone row under 390 px shows instead (.m-short: "Mem"
+ * beside an "88.8%" fits a third of that row, "Memory" does not); the full
+ * name stays there for screen readers.
+ */
+function label(text: string, short = ''): string {
+  if (!short || short === text) return `<span class="m-label"><span>${esc(text)}</span></span>`;
+  return `<span class="m-label"><span class="m-full">${esc(text)}</span><span class="m-short" aria-hidden="true">${esc(short)}</span></span>`;
 }
 
 /** The bar's width: whole percents, as in Beszel (see patchRow for its easing). */
@@ -34,12 +41,23 @@ function barWidth(v: number): number {
   return Math.max(0, Math.min(100, Math.round(v)));
 }
 
+/**
+ * A fill that shows at all (a figure of "0.5%" or more, as pct() writes it,
+ * so two rows that read the same look the same) is drawn at least as wide
+ * as its bar is tall (.meter-fill.is-nonzero): a dot, not a sliver cut by
+ * the track's round end. Every bar with a reading uses it: the list, a
+ * card, a phone row, the dialog, the hardware tab.
+ */
+export function fillShows(v: number): boolean {
+  return Number(clampPct(v).toFixed(1)) >= 0.5;
+}
+
 // A host that has never reported has no readings, only zero-filled defaults:
 // show a dash and an empty track rather than "0.0%" that looks measured.
-function meter(field: string, name: string, v: number, s: Server): string {
-  const shown = s.reported ? `${v.toFixed(1)}%` : '—';
+function meter(field: string, name: string, v: number, s: Server, short = ''): string {
+  const shown = s.reported ? pct(v) : '—';
   const width = s.reported ? barWidth(v) : 0;
-  return `${label(name)}<div class="meter"><span class="meter-val" data-f="${field}-val">${shown}</span><div class="meter-track"><div class="meter-fill ${fillClass(v, s.online)}" data-f="${field}-fill" style="width:${width}%"></div></div></div>`;
+  return `${label(name, short)}<div class="meter"><span class="meter-val" data-f="${field}-val">${shown}</span><div class="meter-track"><div class="meter-fill ${fillClass(v, s.online)}${s.reported && fillShows(v) ? ' is-nonzero' : ''}" data-f="${field}-fill" style="width:${width}%"></div></div></div>`;
 }
 
 function netHtml(s: Server): string {
@@ -159,7 +177,7 @@ export function renderRow(s: Server, _opts: { showTags: boolean }): string {
   <div class="c-os" data-f="os">${osHtml(s)}</div>
   <div class="c-health">${label(t('dash.col.health'))}<span data-f="health">${healthPill(s)}</span></div>
   <div class="c-cpu">${meter('cpu', t('dash.col.cpu'), s.cpu, s)}</div>
-  <div class="c-mem">${meter('mem', t('dash.col.memory'), s.memory, s)}</div>
+  <div class="c-mem">${meter('mem', t('dash.col.memory'), s.memory, s, t('dash.col.memory.short'))}</div>
   <div class="c-disk">${meter('disk', t('dash.col.disk'), s.disk, s)}</div>
   <div class="c-net">${label(t('dash.col.net'))}<div class="net cell-num" data-f="net">${netHtml(s)}</div></div>
   <div class="c-uptime">${label(t('dash.col.uptime'))}<span class="cell-num" data-f="uptime"${up.title ? ` title="${attr(up.title)}"` : ''}>${up.text ? esc(up.text) : '<span class="t-3">—</span>'}</span></div>
@@ -225,7 +243,7 @@ export function patchRow(el: HTMLElement, s: Server, prev: Server | null, _opts:
   const bar = (field: 'cpu' | 'mem' | 'disk', v: number) => {
     const val = q(`${field}-val`);
     const fill = q(`${field}-fill`);
-    const txt = v.toFixed(1) + '%';
+    const txt = pct(v);
     if (val && val.textContent !== txt) val.textContent = txt;
     if (fill) {
       const w = barWidth(v);
@@ -234,6 +252,7 @@ export function patchRow(el: HTMLElement, s: Server, prev: Server | null, _opts:
         fill.classList.toggle('no-ease', Math.abs(w - was) < 5);
         fill.style.width = w + '%';
       }
+      fill.classList.toggle('is-nonzero', fillShows(v));
       const cls = fillClass(v, s.online);
       if (!fill.classList.contains(cls)) {
         fill.classList.remove('fill-ok', 'fill-mid', 'fill-high', 'fill-crit', 'fill-off');

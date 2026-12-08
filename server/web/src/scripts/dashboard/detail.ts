@@ -3,12 +3,12 @@
  * live patching while open, keyboard navigation and hash deep-links.
  */
 import { esc, attr, copyText, flashCopied, sepsHtml, sepsText } from '../core/dom';
-import { bytes, capacityPair, fullStamp, relativeAgo, speedMiB, uptimeLong } from '../core/format';
+import { bytes, capacityPair, fullStamp, pct, relativeAgo, speedMiB, uptimeLong } from '../core/format';
 import { icon } from '../core/icons';
 import { applyI18n, getLang, t } from '../core/i18n';
 import { Modal, topModal } from '../core/modal';
 import { toast } from '../core/toast';
-import { fillClass, healthPill, locationHtml, osHtml, statusOf } from './row';
+import { fillClass, fillShows, healthPill, locationHtml, osHtml, statusOf } from './row';
 import { renderTags } from './tags';
 import { cpuSummary, diskSummary, memorySummary, nicSummary, renderHardware, renderIssues, syncScrollHints, systemRows, updateScrollHint } from './hardware';
 import { TCPingPanel, latestLatencyHtml, prefetchTCPingHistory, tcpingConfigured } from './tcping';
@@ -508,8 +508,8 @@ export class DetailDialog {
     const metric = (key: string, field: string, v: number) => `
       <div class="metric-card">
         <div class="mc-head">${esc(t(key))}</div>
-        <div class="mc-val live-val" data-o="${field}-val">${s.reported ? `${v.toFixed(1)}%` : '—'}</div>
-        <div class="bigmeter-track"><div class="meter-fill ${fillClass(v, s.online)}" data-o="${field}-fill" style="width:${s.reported ? v.toFixed(1) : '0'}%"></div></div>
+        <div class="mc-val live-val" data-o="${field}-val">${s.reported ? pct(v) : '—'}</div>
+        <div class="bigmeter-track"><div class="meter-fill ${fillClass(v, s.online)}${s.reported && fillShows(v) ? ' is-nonzero' : ''}" data-o="${field}-fill" style="width:${s.reported && fillShows(v) ? v.toFixed(1) : '0'}%"></div></div>
         <div class="mc-sub" data-o="${field}-sub"></div>
       </div>`;
     const sysCard = `
@@ -553,11 +553,11 @@ export class DetailDialog {
     const bar = (field: string, v: number) => {
       const val = q(`${field}-val`);
       const fill = q(`${field}-fill`);
-      const text = s.reported ? v.toFixed(1) + '%' : '—';
+      const text = s.reported ? pct(v) : '—';
       if (val && val.textContent !== text) val.textContent = text;
       if (fill) {
-        fill.style.width = (s.reported ? v.toFixed(1) : '0') + '%';
-        fill.className = `meter-fill ${fillClass(v, s.online)}`;
+        fill.style.width = (s.reported && fillShows(v) ? v.toFixed(1) : '0') + '%';
+        fill.className = `meter-fill ${fillClass(v, s.online)}${s.reported && fillShows(v) ? ' is-nonzero' : ''}`;
       }
     };
     bar('cpu', s.cpu);
